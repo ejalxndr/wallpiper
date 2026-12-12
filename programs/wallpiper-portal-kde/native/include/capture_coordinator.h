@@ -99,11 +99,21 @@ private:
     int syncFd = -1;
   };
 
+  struct ChannelInfo {
+    quint32 width = 0;
+    quint32 height = 0;
+    bool hasGeometry = false;
+    qint32 geomX = 0;
+    qint32 geomY = 0;
+  };
+
   std::vector<WallpaperCaptureItem *> m_items;
   std::unordered_map<uint32_t, WallpaperCaptureItem *> m_channelItems;
+  std::unordered_map<uint32_t, ChannelInfo> m_channelInfo;
   WallpaperCaptureItem *m_primaryItem = nullptr;
 
   std::unordered_map<quint32, PendingBuf> m_pendingBufs;
+  std::unordered_map<uint32_t, PendingBuf> m_lastBufs;
   std::unordered_set<uint32_t> m_loggedDroppedChannels;
 
   CaptureSocket *m_captureSocket = nullptr;

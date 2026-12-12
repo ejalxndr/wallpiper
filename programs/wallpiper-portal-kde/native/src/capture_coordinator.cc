@@ -146,23 +146,42 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
             handleBuf(slot, width, height, format, stride, modifier,
                       hasGeometry, geomX, geomY, fd, syncFd);
           });
-  connect(m_captureSocket, &CaptureSocket::frameReceived, this,
-          [this](quint32 slot, int syncFd) {
-            uint32_t channel = slot / kCaptureSlotCount;
-            if (WallpaperCaptureItem *item = channelItem(channel)) {
-              item->stageFrame(slot, syncFd);
-            } else {
-              if (syncFd >= 0) {
-                ::close(syncFd);
-              }
-              if (m_loggedDroppedChannels.insert(channel).second) {
-                qWarning() << "[coordinator] dropping frames for channel"
-                           << channel
-                           << "- output not bound yet (further drops on this "
-                              "channel won't be logged)";
+  connect(
+      m_captureSocket, &CaptureSocket::frameReceived, this,
+      [this](quint32 slot, int syncFd) {
+        uint32_t channel = slot / kCaptureSlotCount;
+        WallpaperCaptureItem *item = channelItem(channel);
+        if (!item) {
+          auto info = m_channelInfo.find(channel);
+          if (info != m_channelInfo.end()) {
+            const ChannelInfo cached = info->second;
+            item = claimItem(channel, cached.width, cached.height,
+                             cached.hasGeometry, cached.geomX, cached.geomY);
+            if (item) {
+              auto last = m_lastBufs.find(channel);
+              if (last != m_lastBufs.end() && last->second.fd >= 0) {
+                item->stageBuf(slot, last->second.width, last->second.height,
+                               last->second.format, last->second.stride,
+                               last->second.modifier, last->second.fd, syncFd);
+                m_lastBufs.erase(last);
+                return;
               }
             }
-          });
+          }
+        }
+        if (item) {
+          item->stageFrame(slot, syncFd);
+        } else {
+          if (syncFd >= 0) {
+            ::close(syncFd);
+          }
+          if (m_loggedDroppedChannels.insert(channel).second) {
+            qWarning() << "[coordinator] dropping frames for channel" << channel
+                       << "- output not bound yet (further drops on this "
+                          "channel won't be logged)";
+          }
+        }
+      });
   connect(m_captureSocket, &CaptureSocket::shmReceived, this,
           [this](quint32 width, quint32 height, quint32 stride, int fd) {
             if (m_primaryItem) {
@@ -441,7 +460,28 @@ CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
 WallpaperCaptureItem *
 CaptureCoordinator::claimItem(uint32_t channel, quint32 width, quint32 height,
                               bool hasGeometry, qint32 geomX, qint32 geomY) {
+  auto previous = m_channelInfo.find(channel);
+  bool layoutChanged = false;
+  if (previous != m_channelInfo.end()) {
+    const ChannelInfo &cached = previous->second;
+    layoutChanged = cached.width != width || cached.height != height;
+    if (!layoutChanged && hasGeometry) {
+      layoutChanged = !cached.hasGeometry ||
+                      !nearlyEqual(cached.geomX, geomX) ||
+                      !nearlyEqual(cached.geomY, geomY);
+    }
+  }
+  m_channelInfo[channel] =
+      ChannelInfo{width, height, hasGeometry, geomX, geomY};
+
   WallpaperCaptureItem *item = channelItem(channel);
+  if (item && layoutChanged) {
+    qInfo() << "[coordinator] channel" << channel << "reused by another"
+            << "renderer at position" << geomX << "," << geomY << "size"
+            << width << "x" << height << ", releasing its previous screen";
+    m_channelItems.erase(channel);
+    item = nullptr;
+  }
   if (!item && hasGeometry) {
     item = claimItemForPosition(channel, geomX, geomY);
   }
@@ -461,6 +501,29 @@ void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
       claimItem(channel, width, height, hasGeometry, geomX, geomY);
   if (item) {
     item->stageBuf(slot, width, height, format, stride, modifier, fd, syncFd);
+    if (fd >= 0) {
+      int retainedFd = ::dup(fd);
+      if (retainedFd >= 0) {
+        auto old = m_lastBufs.find(channel);
+        if (old != m_lastBufs.end()) {
+          if (old->second.fd >= 0) {
+            ::close(old->second.fd);
+          }
+          if (old->second.syncFd >= 0) {
+            ::close(old->second.syncFd);
+          }
+        }
+        PendingBuf retained;
+        retained.width = width;
+        retained.height = height;
+        retained.format = format;
+        retained.stride = stride;
+        retained.modifier = modifier;
+        retained.fd = retainedFd;
+        retained.syncFd = -1;
+        m_lastBufs[channel] = retained;
+      }
+    }
     return;
   }
 
@@ -520,7 +583,17 @@ void CaptureCoordinator::teardownSockets() {
     }
   }
   m_pendingBufs.clear();
+  for (auto &[channel, retained] : m_lastBufs) {
+    if (retained.fd >= 0) {
+      ::close(retained.fd);
+    }
+    if (retained.syncFd >= 0) {
+      ::close(retained.syncFd);
+    }
+  }
+  m_lastBufs.clear();
   m_loggedDroppedChannels.clear();
+  m_channelInfo.clear();
 }
 
 std::optional<WallpiperProtocol::MonitorGeometry>
