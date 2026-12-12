@@ -134,6 +134,43 @@ static uint32_t read_u32le(const uint8_t *buf, size_t off) {
          ((uint32_t)buf[off + 2] << 16) | ((uint32_t)buf[off + 3] << 24);
 }
 
+/* Wallpaper Engine's tray glyph is a dark silhouette (its RGB is black or
+ * near-black grey; the shape lives in the alpha channel).  That reads fine
+ * on Windows' light taskbar but is nearly invisible on the dark panels
+ * typical of Linux desktops.  When every visible pixel is a dark,
+ * near-greyscale colour, invert it to a light grey, preserving alpha (and
+ * any greyscale shading, inverted).  Coloured or already-light icons are
+ * left untouched. */
+static void lighten_dark_silhouette(uint8_t *argb, size_t pixel_count) {
+  bool any_visible = false;
+  bool eligible = true;
+  for (size_t i = 0; i < pixel_count; i++) {
+    uint8_t a = argb[i * 4 + 0];
+    if (a == 0) {
+      continue;
+    }
+    any_visible = true;
+    uint8_t r = argb[i * 4 + 1], g = argb[i * 4 + 2], b = argb[i * 4 + 3];
+    uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (mx > 96 || mx - mn > 32) {
+      eligible = false;
+      break;
+    }
+  }
+  if (!any_visible || !eligible) {
+    return;
+  }
+  for (size_t i = 0; i < pixel_count; i++) {
+    if (argb[i * 4 + 0] == 0) {
+      continue;
+    }
+    argb[i * 4 + 1] = (uint8_t)(255 - argb[i * 4 + 1]);
+    argb[i * 4 + 2] = (uint8_t)(255 - argb[i * 4 + 2]);
+    argb[i * 4 + 3] = (uint8_t)(255 - argb[i * 4 + 3]);
+  }
+}
+
 bool wp_tray_parse_icon_file(const uint8_t *buf, size_t len,
                              wp_tray_icon_t *out) {
   if (len < 36) {
@@ -185,6 +222,7 @@ bool wp_tray_parse_icon_file(const uint8_t *buf, size_t len,
     argb[i * 4 + 2] = g;
     argb[i * 4 + 3] = b;
   }
+  lighten_dark_silhouette(argb, pixel_count);
 
   out->width = width;
   out->height = height;
