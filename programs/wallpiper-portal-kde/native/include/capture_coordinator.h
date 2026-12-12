@@ -34,12 +34,14 @@
 #include <unordered_set>
 #include <vector>
 
+QT_FORWARD_DECLARE_CLASS(QScreen)
 QT_FORWARD_DECLARE_CLASS(QTimer)
 
 namespace WallpiperKde {
 
 class CaptureSocket;
 class CtlListener;
+class NativeWindowWatcher;
 class WallpaperCaptureItem;
 
 class CaptureCoordinator : public QObject {
@@ -51,6 +53,10 @@ public:
   void unregisterItem(WallpaperCaptureItem *item);
   void reevaluateActiveItem();
   bool captureChannel(uint32_t channel, const QString &path, QString &err);
+  std::optional<uint32_t> channelForScreen(const QScreen *screen) const;
+
+  void setWallpaperCursor(int32_t x, int32_t y);
+  void clearWallpaperCursor();
 
 private:
   explicit CaptureCoordinator(QObject *parent = nullptr);
@@ -93,11 +99,21 @@ private:
     int syncFd = -1;
   };
 
+  struct ChannelInfo {
+    quint32 width = 0;
+    quint32 height = 0;
+    bool hasGeometry = false;
+    qint32 geomX = 0;
+    qint32 geomY = 0;
+  };
+
   std::vector<WallpaperCaptureItem *> m_items;
   std::unordered_map<uint32_t, WallpaperCaptureItem *> m_channelItems;
+  std::unordered_map<uint32_t, ChannelInfo> m_channelInfo;
   WallpaperCaptureItem *m_primaryItem = nullptr;
 
   std::unordered_map<quint32, PendingBuf> m_pendingBufs;
+  std::unordered_map<uint32_t, PendingBuf> m_lastBufs;
   std::unordered_set<uint32_t> m_loggedDroppedChannels;
 
   CaptureSocket *m_captureSocket = nullptr;
@@ -105,8 +121,10 @@ private:
 
   QTimer *m_cursorTimer = nullptr;
   QTimer *m_pendingRetryTimer = nullptr;
+  NativeWindowWatcher *m_nativeWindowWatcher = nullptr;
   std::atomic<int32_t> m_cursorX{0};
   std::atomic<int32_t> m_cursorY{0};
+  std::atomic<bool> m_wallpaperCursorActive{false};
 };
 
 } // namespace WallpiperKde
