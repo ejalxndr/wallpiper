@@ -48,6 +48,11 @@ void wp_cleanup(void) {
 
   wp_kill_pids_gracefully(pids.pids, pids.count);
 
+  /* the rest of the prefix (wineserver, services, and especially the 32-bit
+   * wallpaper32.exe the LD_PRELOAD guardian can't reach) must not outlive
+   * us, or the next launch hands off to a stale Wallpaper Engine instance */
+  wp_terminate_wine_prefix("daemon shutdown");
+
   int display_pid;
   if (wp_portal_take_display_pid(&display_pid)) {
     wp_kill_pids_gracefully(&display_pid, 1);

@@ -28,6 +28,7 @@
 #include "fonts.h"
 #include "portal.h"
 #include "process.h"
+#include "signals.h"
 #include "vk_layer.h"
 
 #include <fcntl.h>
@@ -64,6 +65,119 @@ static void set_proton_env(const char *compatdata) {
   setenv("STEAM_COMPAT_DATA_PATH", compatdata, 1);
   setenv("SteamAppId", WALLPAPER_ENGINE_APP_ID, 1);
   setenv("SteamGameId", WALLPAPER_ENGINE_APP_ID, 1);
+}
+
+/*
+ * Wallpaper Engine's "start with Windows (high priority)" option installs an
+ * auto-start Windows service whose ImagePath launches WE itself, typically
+ * the 32-bit wallpaper32.exe. Under Wine, services.exe starts it every time
+ * the prefix boots, racing the wallpaper64.exe we launch for WE's
+ * single-instance lock. When the service's instance wins, our wallpaper64.exe
+ * hands off and exits, and the surviving 32-bit renderer can't load our
+ * 64-bit capture layer: black wallpaper. wallpiperd is the launcher here, so
+ * the service is disabled. Must only run while the prefix's wineserver is
+ * down (it rewrites system.reg on disk).
+ */
+#define WE_SERVICE_KEY                                                         \
+  "[System\\\\ControlSet001\\\\Services\\\\Wallpaper Engine Service]"
+#define SERVICE_START_PREFIX "\"Start\"=dword:"
+#define SERVICE_START_DISABLED "\"Start\"=dword:00000004"
+
+static void disable_we_service_autostart(const char *compatdata) {
+  char reg_path[1024];
+  int n = snprintf(reg_path, sizeof(reg_path), "%s/pfx/system.reg", compatdata);
+  if (n <= 0 || (size_t)n >= sizeof(reg_path)) {
+    return;
+  }
+
+  FILE *f = fopen(reg_path, "rb");
+  if (!f) {
+    return;
+  }
+  struct stat st;
+  if (fstat(fileno(f), &st) != 0 || st.st_size <= 0) {
+    fclose(f);
+    return;
+  }
+  size_t len = (size_t)st.st_size;
+  char *buf = malloc(len + 1);
+  if (!buf) {
+    fclose(f);
+    return;
+  }
+  size_t got = fread(buf, 1, len, f);
+  fclose(f);
+  if (got != len) {
+    free(buf);
+    return;
+  }
+  buf[len] = '\0';
+
+  /* locate the service key at the start of a line */
+  char *key = buf;
+  for (;;) {
+    key = strstr(key, WE_SERVICE_KEY);
+    if (!key || key == buf || key[-1] == '\n') {
+      break;
+    }
+    key++;
+  }
+  if (!key) {
+    free(buf);
+    return;
+  }
+
+  /* find "Start"=dword:XXXXXXXX inside this key's section */
+  char *start_line = NULL;
+  char *line = strchr(key, '\n');
+  while (line) {
+    line++;
+    if (*line == '[' || *line == '\0') {
+      break;
+    }
+    if (strncmp(line, SERVICE_START_PREFIX, strlen(SERVICE_START_PREFIX)) ==
+        0) {
+      start_line = line;
+      break;
+    }
+    line = strchr(line, '\n');
+  }
+  if (!start_line ||
+      (size_t)(buf + len - start_line) < strlen(SERVICE_START_DISABLED) ||
+      strncmp(start_line, SERVICE_START_DISABLED,
+              strlen(SERVICE_START_DISABLED)) == 0) {
+    free(buf);
+    return;
+  }
+
+  /* same-length replacement of the 8 hex digits */
+  memcpy(start_line, SERVICE_START_DISABLED, strlen(SERVICE_START_DISABLED));
+
+  char tmp_path[1100];
+  snprintf(tmp_path, sizeof(tmp_path), "%s.wallpiper-tmp", reg_path);
+  FILE *out = fopen(tmp_path, "wb");
+  if (!out) {
+    free(buf);
+    return;
+  }
+  bool ok = fwrite(buf, 1, len, out) == len;
+  ok = (fflush(out) == 0) && ok;
+  ok = (fsync(fileno(out)) == 0) && ok;
+  ok = (fclose(out) == 0) && ok;
+  free(buf);
+  if (ok) {
+    chmod(tmp_path, st.st_mode & 07777);
+    ok = rename(tmp_path, reg_path) == 0;
+  }
+  if (!ok) {
+    unlink(tmp_path);
+    printf("warning: failed to disable the Wallpaper Engine Service in %s\n",
+           reg_path);
+    return;
+  }
+  printf("disabled the auto-start \"Wallpaper Engine Service\" in the wine "
+         "prefix: it launches a competing (32-bit) Wallpaper Engine instance "
+         "that wallpiper cannot capture\n");
 }
 
 static bool renderer_pid_still_valid(int pid) {
@@ -265,6 +379,7 @@ void wp_renderer_spawn(void) {
     dup2(logfd, STDERR_FILENO);
     close(logfd);
     setpgid(0, 0);
+    wp_reset_child_signals();
 
     set_proton_env(compatdata);
     wp_dwmapi_shim_wire_up();
@@ -378,6 +493,18 @@ void wp_renderer_swap(void) {
   wp_pid_list_t existing;
   wp_find_renderer_pids(&existing);
   if (existing.count == 0) {
+    /* a previous session that died without cleaning up (crash, SIGKILL,
+     * logout) can leave Wallpaper Engine processes in the prefix; a fresh
+     * launch would hand off to them instead of starting cleanly */
+    wp_terminate_wine_prefix("stale session from a previous run");
+
+    /* prefix is down now, so its registry can be safely edited on disk */
+    char compatdata[768];
+    char err[256];
+    if (wp_compatdata_dir(compatdata, sizeof(compatdata), err, sizeof(err))) {
+      disable_we_service_autostart(compatdata);
+    }
+
     wp_renderer_spawn();
   }
 }

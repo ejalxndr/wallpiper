@@ -53,6 +53,22 @@ static void *sigchld_thread_main(void *arg) {
   return NULL;
 }
 
+void wp_block_daemon_signals(void) {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGCHLD);
+  sigaddset(&set, SIGINT);
+  sigaddset(&set, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
+void wp_reset_child_signals(void) {
+  sigset_t empty;
+  sigemptyset(&empty);
+  sigprocmask(SIG_SETMASK, &empty, NULL);
+  signal(SIGPIPE, SIG_DFL);
+}
+
 void wp_reap_children_forever(void) {
   sigset_t set;
   sigemptyset(&set);
