@@ -31,12 +31,17 @@
 #include "signals.h"
 #include "vk_layer.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -317,6 +322,46 @@ static bool discover_new_renderer_pid(const wp_pid_list_t *pre_spawn,
   return false;
 }
 
+/*
+ * The proton wrapper is our direct child and lives exactly as long as
+ * Wallpaper Engine does. When it exits (the user picked "Quit" in the tray,
+ * or closed WE's crash dialog), shut the daemon down through the regular
+ * SIGTERM path so the portal is detached, the prefix is cleaned up and the
+ * tray icon goes away, instead of idling with nothing to display.
+ */
+static void *wrapper_exit_watch_main(void *arg) {
+  int pid = (int)(intptr_t)arg;
+
+  int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+  if (pidfd >= 0) {
+    struct pollfd pfd = {.fd = pidfd, .events = POLLIN};
+    while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {
+    }
+    close(pidfd);
+  } else {
+    /* pidfd unsupported: fall back to polling; the SIGCHLD reaper thread
+     * reaps the wrapper, after which kill() reports ESRCH */
+    while (kill(pid, 0) == 0 || errno != ESRCH) {
+      sleep(1);
+    }
+  }
+
+  printf("wallpaper engine exited (proton wrapper pid=%d), shutting down\n",
+         pid);
+  kill(getpid(), SIGTERM);
+  return NULL;
+}
+
+static void watch_wrapper_exit(int pid) {
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, wrapper_exit_watch_main,
+                     (void *)(intptr_t)pid) != 0) {
+    printf("failed to start wallpaper engine exit watcher\n");
+    return;
+  }
+  pthread_detach(thread);
+}
+
 void wp_renderer_spawn(void) {
   printf("spawning wallpaper-engine...\n");
 
@@ -451,6 +496,7 @@ void wp_renderer_spawn(void) {
   close(logfd);
   printf("spawned proton wrapper pid=%d\n", (int)pid);
   write_tracked_wrapper_pid((int)pid);
+  watch_wrapper_exit((int)pid);
 
   if (have_old_wrapper) {
     printf("cleaning up old proton wrapper pid=%d\n", old_wrapper_pid);
