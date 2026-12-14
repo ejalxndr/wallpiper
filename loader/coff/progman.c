@@ -28,6 +28,7 @@
 #include "pe_iat.h"
 #include "spawn.h"
 #include "tray.h"
+#include "ui_shadow.h"
 #include "util.h"
 #include "waitobj.h"
 #include "window_visibility.h"
@@ -127,4 +128,5 @@ void install_progman_hook(void) {
   install_spawn_hooks();
   install_cursor_hooks();
   install_window_visibility_hooks();
+  install_ui_shadow_suppressor();
 }
