@@ -117,6 +117,10 @@ struct HGDIOBJ__ {
   int unused;
 };
 typedef struct HGDIOBJ__ *HGDIOBJ;
+struct HWINEVENTHOOK__ {
+  int unused;
+};
+typedef struct HWINEVENTHOOK__ *HWINEVENTHOOK;
 
 typedef UINT_PTR WPARAM;
 typedef LONG_PTR LPARAM;
@@ -131,6 +135,8 @@ typedef INT_PTR (*DLGPROC)(HWND, UINT, WPARAM, LPARAM);
 typedef INT_PTR (*WNDENUMPROC)(HWND, LPARAM);
 typedef unsigned char BOOLEAN;
 typedef void (*WAITORTIMERCALLBACK)(PVOID, BOOLEAN);
+typedef void (*WINEVENTPROC)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD,
+                             DWORD);
 
 #define WINAPI
 #define CALLBACK
