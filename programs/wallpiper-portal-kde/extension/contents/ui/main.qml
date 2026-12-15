@@ -22,6 +22,7 @@
  */
 
 import QtQuick
+import QtMultimedia
 import org.kde.plasma.plasmoid
 import dev.wallpiper.capture as WallpiperCapture
 
@@ -31,6 +32,34 @@ WallpaperItem {
     WallpiperCapture.CaptureItem {
         id: captureItem
         anchors.fill: parent
+    }
+
+    // Video wallpapers are played here (GPU-decoded) instead of through
+    // Wallpaper Engine under Wine, which can't keep up with 4K video.
+    // wallpiperd sets captureItem.nativeVideo while one is active.
+    MediaPlayer {
+        id: nativePlayer
+        source: captureItem.nativeVideo
+        loops: MediaPlayer.Infinite
+        videoOutput: nativeVideoOutput
+        onSourceChanged: {
+            if (source.toString() !== "")
+                play()
+            else
+                stop()
+        }
+        onErrorOccurred: (error, errorString) => console.warn("wallpiper: native video:", errorString)
+    }
+
+    VideoOutput {
+        id: nativeVideoOutput
+        anchors.fill: parent
+        fillMode: VideoOutput.PreserveAspectCrop
+        // keep showing the captured frame until the first video frame is ready
+        visible: captureItem.nativeVideo.toString() !== ""
+                 && nativePlayer.playbackState === MediaPlayer.PlayingState
+                 && (nativePlayer.mediaStatus === MediaPlayer.BufferedMedia
+                     || nativePlayer.mediaStatus === MediaPlayer.LoadedMedia)
     }
 
     Rectangle {

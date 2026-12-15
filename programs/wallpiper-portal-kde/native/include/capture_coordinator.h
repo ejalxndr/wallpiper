@@ -26,6 +26,7 @@
 #include "protocol.h"
 
 #include <QObject>
+#include <QUrl>
 
 #include <atomic>
 #include <cstdint>
@@ -73,6 +74,7 @@ private:
   std::optional<WallpiperProtocol::MonitorGeometry>
   geometryFromActiveItem() const;
   void handleDetach();
+  void handleNativeVideo(const QString &path);
   void handleSetDebug(bool enabled);
 
   void handleBuf(quint32 slot, quint32 width, quint32 height, quint32 format,
@@ -99,6 +101,7 @@ private:
 
   std::unordered_map<quint32, PendingBuf> m_pendingBufs;
   std::unordered_set<uint32_t> m_loggedDroppedChannels;
+  QUrl m_nativeVideo;
 
   CaptureSocket *m_captureSocket = nullptr;
   CtlListener *m_ctlListener = nullptr;

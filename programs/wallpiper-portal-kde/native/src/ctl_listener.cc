@@ -83,6 +83,10 @@ void CtlListener::setRenderNodeProvider(RenderNodeProvider provider) {
   m_renderNodeProvider = std::move(provider);
 }
 
+void CtlListener::setVideoHandler(VideoHandler handler) {
+  m_videoHandler = std::move(handler);
+}
+
 void CtlListener::run() {
   const std::string path =
       WallpiperProtocol::ctlSocketPath(m_portalName).toStdString();
@@ -216,6 +220,22 @@ void CtlListener::handleConnection(int clientFd) {
     }
     break;
   }
+  case WallpiperProtocol::CtlRequest::Video: {
+    auto path = WallpiperProtocol::parseCtlRequestVideo(line);
+    if (!path) {
+      response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
+    } else if (m_videoHandler) {
+      m_videoHandler(*path);
+      response = WallpiperProtocol::CtlResponseOk{};
+    }
+    break;
+  }
+  case WallpiperProtocol::CtlRequest::VideoOff:
+    if (m_videoHandler) {
+      m_videoHandler(QString());
+      response = WallpiperProtocol::CtlResponseOk{};
+    }
+    break;
   case WallpiperProtocol::CtlRequest::RenderNode:
     if (m_renderNodeProvider) {
       if (auto node = m_renderNodeProvider()) {

@@ -23,6 +23,7 @@
 
 #include "cleanup.h"
 
+#include "native_video.h"
 #include "portal.h"
 #include "process.h"
 
@@ -30,6 +31,8 @@
 
 void wp_cleanup(void) {
   printf("wallpiperd shutting down, cleaning up spawned processes\n");
+
+  wp_native_video_stop();
 
   bool detached = wp_portal_detach_display();
   printf("display detach handshake -> %s\n",

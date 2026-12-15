@@ -635,3 +635,41 @@ void wp_ctl_listener_reply(wp_ctl_listener_t *listener, uint32_t generation,
   }
   pthread_mutex_unlock(&listener->mutex);
 }
+
+bool wp_send_ctl_video_request(const char *portal_name, const char *path,
+                               wp_ctl_response_t *out) {
+  char req_line[WP_CTL_CAPTURE_PATH_MAX + 32];
+  int n = path ? snprintf(req_line, sizeof(req_line), "VIDEO %s\n", path)
+               : snprintf(req_line, sizeof(req_line), "VIDEO_OFF\n");
+  if (n <= 0 || (size_t)n >= sizeof(req_line) ||
+      (path && strchr(path, '\n'))) {
+    return false;
+  }
+
+  char sock_path[256];
+  if (!wp_ctl_socket_path(portal_name, sock_path, sizeof(sock_path))) {
+    return false;
+  }
+  int sock = connect_unix_stream(sock_path);
+  if (sock < 0) {
+    return false;
+  }
+  if (!set_timeouts(sock, 5, 1)) {
+    close(sock);
+    return false;
+  }
+
+  size_t req_len = strlen(req_line);
+  if (write(sock, req_line, req_len) != (ssize_t)req_len) {
+    close(sock);
+    return false;
+  }
+
+  char resp_line[512];
+  bool got_line = read_line(sock, resp_line, sizeof(resp_line));
+  close(sock);
+  if (!got_line) {
+    return false;
+  }
+  return wp_ctl_response_parse(resp_line, out);
+}

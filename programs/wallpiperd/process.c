@@ -126,8 +126,25 @@ static void scan_proc_pids(wp_pid_list_t *out,
 static bool comm_is_renderer(int pid, const void *ctx) {
   (void)ctx;
   char comm[256];
-  return read_comm(pid, comm, sizeof(comm)) &&
-         strcmp(comm, "wallpaper64.exe") == 0;
+  if (!read_comm(pid, comm, sizeof(comm)) ||
+      strcmp(comm, "wallpaper64.exe") != 0) {
+    return false;
+  }
+  /* `wallpaper64.exe -control ...` (sent by wallpiperctl) is a short-lived
+   * client forwarding a command to the real renderer. Arguments in
+   * /proc/<pid>/cmdline are NUL-separated, so search the bytes read. */
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+  FILE *f = fopen(path, "r");
+  if (f) {
+    char cmdline[8192];
+    size_t n = fread(cmdline, 1, sizeof(cmdline), f);
+    fclose(f);
+    if (memmem(cmdline, n, "-control", 8) != NULL) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void wp_find_renderer_pids(wp_pid_list_t *out) {

@@ -79,6 +79,12 @@ bool wp_send_ctl_request(const char *portal_name, wp_ctl_request_t request,
 bool wp_send_ctl_capture_request(const char *portal_name, uint32_t channel,
                                  const char *path, wp_ctl_response_t *out);
 
+/* Asks the portal to play a video file natively on top of the captured
+ * frames ("VIDEO <path>"), or to stop doing so when path is NULL
+ * ("VIDEO_OFF"). Portals without native video support reply with an error. */
+bool wp_send_ctl_video_request(const char *portal_name, const char *path,
+                               wp_ctl_response_t *out);
+
 typedef struct wp_ctl_listener wp_ctl_listener_t;
 typedef void (*wp_ctl_cursor_pos_fn)(void *ctx, wp_ctl_response_t *out);
 

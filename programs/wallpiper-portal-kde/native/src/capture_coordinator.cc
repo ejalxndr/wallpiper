@@ -166,6 +166,11 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
         this, [this, enabled]() { handleSetDebug(enabled); },
         Qt::BlockingQueuedConnection);
   });
+  m_ctlListener->setVideoHandler([this](const QString &path) {
+    QMetaObject::invokeMethod(
+        this, [this, path]() { handleNativeVideo(path); },
+        Qt::BlockingQueuedConnection);
+  });
   m_ctlListener->setCaptureHandler(
       [this](uint32_t channel, const QString &path, QString &err) -> bool {
         return captureChannel(channel, path, err);
@@ -191,6 +196,7 @@ void CaptureCoordinator::registerItem(WallpaperCaptureItem *item) {
     return;
   }
   m_items.push_back(item);
+  item->setNativeVideo(m_nativeVideo);
   ensureSocketsBound();
   reevaluateActiveItem();
   retryPendingBufs();
@@ -451,10 +457,25 @@ CaptureCoordinator::geometryFromActiveItem() const {
 }
 
 void CaptureCoordinator::handleDetach() {
+  /* the daemon is going away; native playback must not outlive it */
+  handleNativeVideo(QString());
   for (auto *item : m_items) {
     item->requestDetach();
   }
   qInfo() << "[ctl] detached, released all buffers";
+}
+
+void CaptureCoordinator::handleNativeVideo(const QString &path) {
+  QUrl url = path.isEmpty() ? QUrl() : QUrl::fromLocalFile(path);
+  if (url == m_nativeVideo) {
+    return;
+  }
+  m_nativeVideo = url;
+  for (auto *item : m_items) {
+    item->setNativeVideo(url);
+  }
+  qInfo() << "[ctl] native video ->"
+          << (path.isEmpty() ? QStringLiteral("off") : path);
 }
 
 bool CaptureCoordinator::captureChannel(uint32_t channel, const QString &path,

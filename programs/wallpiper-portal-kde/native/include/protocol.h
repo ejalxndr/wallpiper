@@ -105,10 +105,16 @@ enum class CtlRequest {
   Ping,
   Capture,
   RenderNode,
+  Video,
+  VideoOff,
 };
 
 std::optional<CtlRequest> parseCtlRequest(const std::string &line);
 std::string encodeCtlRequest(CtlRequest request);
+
+/* Only valid to call when parseCtlRequest() returned CtlRequest::Video;
+ * returns the file path to play natively. */
+std::optional<QString> parseCtlRequestVideo(const std::string &line);
 
 struct CtlRequestCapture {
   uint32_t channel = 0;

@@ -289,7 +289,33 @@ std::optional<CtlRequest> parseCtlRequest(const std::string &line) {
     return CtlRequest::RenderNode;
   if (trimmed.rfind("CAPTURE ", 0) == 0)
     return CtlRequest::Capture;
+  if (trimmed == "VIDEO_OFF")
+    return CtlRequest::VideoOff;
+  if (trimmed.rfind("VIDEO ", 0) == 0)
+    return CtlRequest::Video;
   return std::nullopt;
+}
+
+std::optional<QString> parseCtlRequestVideo(const std::string &line) {
+  std::string trimmed = line;
+  while (!trimmed.empty() &&
+         std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+    trimmed.pop_back();
+  }
+  if (trimmed.rfind("VIDEO ", 0) != 0) {
+    return std::nullopt;
+  }
+  std::string path = trimmed.substr(6);
+  size_t start = 0;
+  while (start < path.size() &&
+         std::isspace(static_cast<unsigned char>(path[start]))) {
+    ++start;
+  }
+  path = path.substr(start);
+  if (path.empty() || path[0] != '/') {
+    return std::nullopt;
+  }
+  return QString::fromStdString(path);
 }
 
 std::optional<CtlRequestCapture> parseCtlRequestCapture(const std::string &line) {
@@ -351,7 +377,10 @@ std::string encodeCtlRequest(CtlRequest request) {
   case CtlRequest::RenderNode:
     return "RENDER_NODE\n";
   case CtlRequest::Capture:
+  case CtlRequest::Video:
     return {};
+  case CtlRequest::VideoOff:
+    return "VIDEO_OFF\n";
   }
   return {};
 }

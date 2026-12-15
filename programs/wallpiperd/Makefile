@@ -40,6 +40,7 @@ SRCS := \
 	font_rename.c \
 	fonts.c \
 	main.c \
+	native_video.c \
 	portal.c \
 	process.c \
 	renderer.c \

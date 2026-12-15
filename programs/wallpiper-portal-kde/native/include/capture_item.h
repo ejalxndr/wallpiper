@@ -29,6 +29,7 @@
 
 #include <QQuickItem>
 #include <QSGTexture>
+#include <QUrl>
 #include <qopengl.h>
 #include <qqmlintegration.h>
 
@@ -63,6 +64,9 @@ class WallpaperCaptureItem : public QQuickItem {
   QML_NAMED_ELEMENT(CaptureItem)
 
   Q_PROPERTY(bool debugEnabled READ debugEnabled NOTIFY debugEnabledChanged)
+  /* Video file the portal plays natively on top of the captured frames
+   * (empty when Wallpaper Engine isn't showing a video wallpaper). */
+  Q_PROPERTY(QUrl nativeVideo READ nativeVideo NOTIFY nativeVideoChanged)
   Q_PROPERTY(int displayFps READ displayFps NOTIFY statsChanged)
   Q_PROPERTY(int captureFps READ captureFps NOTIFY statsChanged)
   Q_PROPERTY(double lastFrameMs READ lastFrameMs NOTIFY statsChanged)
@@ -81,10 +85,12 @@ public:
   void clearDisplay();
   void requestDetach();
   void setDebugEnabled(bool enabled);
+  void setNativeVideo(const QUrl &url);
 
   std::shared_ptr<CaptureCompletion> beginCapture(const QString &path);
 
   bool debugEnabled() const { return m_debugEnabled; }
+  QUrl nativeVideo() const { return m_nativeVideo; }
   int displayFps() const { return m_displayFps; }
   int captureFps() const { return m_captureFps; }
   double lastFrameMs() const { return m_lastFrameMs; }
@@ -95,6 +101,7 @@ public:
 
 signals:
   void debugEnabledChanged();
+  void nativeVideoChanged();
   void statsChanged();
 
 protected:
@@ -180,6 +187,7 @@ private:
   std::optional<quint32> m_loggedFormat;
 
   bool m_debugEnabled = false;
+  QUrl m_nativeVideo;
   int m_displayFps = 0;
   int m_captureFps = 0;
   double m_lastFrameMs = 0.0;
