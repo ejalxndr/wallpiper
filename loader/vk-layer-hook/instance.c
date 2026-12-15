@@ -116,58 +116,112 @@ static const char *const REQUIRED_INSTANCE_EXTENSIONS[] = {
     "VK_EXT_physical_device_drm",
 };
 #define REQUIRED_INSTANCE_EXTENSION_COUNT                                      \
-  (sizeof(REQUIRED_INSTANCE_EXTENSIONS) / sizeof(REQUIRED_INSTANCE_EXTENSIONS[0]))
+  (sizeof(REQUIRED_INSTANCE_EXTENSIONS) /                                      \
+   sizeof(REQUIRED_INSTANCE_EXTENSIONS[0]))
 
-static VkInstance g_instance = VK_NULL_HANDLE;
-static PFN_vkGetInstanceProcAddr g_next_gipa = NULL;
-static PFN_vkDestroyInstance g_next_destroy_instance = NULL;
-static PFN_vkGetPhysicalDeviceMemoryProperties
-    g_get_physical_device_memory_properties = NULL;
-static PFN_vkGetPhysicalDeviceFormatProperties2
-    g_get_physical_device_format_properties2 = NULL;
-static PFN_vkGetPhysicalDeviceProperties2 g_get_physical_device_properties2 =
-    NULL;
-static PFN_vkGetPhysicalDeviceProperties g_get_physical_device_properties =
-    NULL;
-static PFN_vkEnumeratePhysicalDevices g_next_enumerate_physical_devices = NULL;
-static PFN_vkEnumeratePhysicalDeviceGroups
-    g_next_enumerate_physical_device_groups = NULL;
-static PFN_wp_vkCreateXlibSurfaceKHR g_next_create_xlib_surface_khr = NULL;
+/*
+ * Every live instance's next-in-chain functions. A process can have several
+ * instances at once (Wallpaper Engine has one per graphics API in use, e.g.
+ * D3D9 for videos and D3D11 for scenes, and destroys them independently), so
+ * calls are routed by the dispatch key of the instance or physical device
+ * they are made on. Physical devices share their instance's dispatch key.
+ */
+typedef struct {
+  void *key;
+  VkInstance instance;
+  PFN_vkGetInstanceProcAddr next_gipa;
+  PFN_vkDestroyInstance destroy_instance;
+  PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties;
+  PFN_vkGetPhysicalDeviceFormatProperties2
+      get_physical_device_format_properties2;
+  PFN_vkGetPhysicalDeviceProperties2 get_physical_device_properties2;
+  PFN_vkGetPhysicalDeviceProperties get_physical_device_properties;
+  PFN_vkEnumeratePhysicalDevices enumerate_physical_devices;
+  PFN_vkEnumeratePhysicalDeviceGroups enumerate_physical_device_groups;
+  PFN_wp_vkCreateXlibSurfaceKHR create_xlib_surface_khr;
+} wp_instance_data_t;
 
-void wp_global_instance_set(VkInstance instance,
-                            PFN_vkGetInstanceProcAddr next_gipa) {
-  if (g_instance != VK_NULL_HANDLE) {
-    return;
-  }
-  g_instance = instance;
-  g_next_gipa = next_gipa;
-  g_next_destroy_instance =
+#define WP_MAX_INSTANCES 16
+
+static pthread_mutex_t g_instances_mutex = PTHREAD_MUTEX_INITIALIZER;
+static wp_instance_data_t g_instances[WP_MAX_INSTANCES];
+
+static void instance_register(VkInstance instance,
+                              PFN_vkGetInstanceProcAddr next_gipa) {
+  wp_instance_data_t data = {
+      .key = wp_dispatch_key(instance),
+      .instance = instance,
+      .next_gipa = next_gipa,
+  };
+  data.destroy_instance =
       (PFN_vkDestroyInstance)next_gipa(instance, "vkDestroyInstance");
-  g_get_physical_device_memory_properties =
+  data.get_physical_device_memory_properties =
       (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(
           instance, "vkGetPhysicalDeviceMemoryProperties");
-  g_get_physical_device_format_properties2 =
+  data.get_physical_device_format_properties2 =
       (PFN_vkGetPhysicalDeviceFormatProperties2)next_gipa(
           instance, "vkGetPhysicalDeviceFormatProperties2");
-  g_get_physical_device_properties2 =
+  data.get_physical_device_properties2 =
       (PFN_vkGetPhysicalDeviceProperties2)next_gipa(
           instance, "vkGetPhysicalDeviceProperties2");
-  g_get_physical_device_properties =
+  data.get_physical_device_properties =
       (PFN_vkGetPhysicalDeviceProperties)next_gipa(
           instance, "vkGetPhysicalDeviceProperties");
-  g_next_enumerate_physical_devices = (PFN_vkEnumeratePhysicalDevices)next_gipa(
+  data.enumerate_physical_devices = (PFN_vkEnumeratePhysicalDevices)next_gipa(
       instance, "vkEnumeratePhysicalDevices");
-  g_next_enumerate_physical_device_groups =
+  data.enumerate_physical_device_groups =
       (PFN_vkEnumeratePhysicalDeviceGroups)next_gipa(
           instance, "vkEnumeratePhysicalDeviceGroups");
-  if (!g_next_enumerate_physical_device_groups) {
+  if (!data.enumerate_physical_device_groups) {
     /* pre-1.1 instances that only enabled VK_KHR_device_group_creation */
-    g_next_enumerate_physical_device_groups =
+    data.enumerate_physical_device_groups =
         (PFN_vkEnumeratePhysicalDeviceGroups)next_gipa(
             instance, "vkEnumeratePhysicalDeviceGroupsKHR");
   }
-  g_next_create_xlib_surface_khr = (PFN_wp_vkCreateXlibSurfaceKHR)next_gipa(
+  data.create_xlib_surface_khr = (PFN_wp_vkCreateXlibSurfaceKHR)next_gipa(
       instance, "vkCreateXlibSurfaceKHR");
+
+  pthread_mutex_lock(&g_instances_mutex);
+  wp_instance_data_t *slot = NULL;
+  for (size_t i = 0; i < WP_MAX_INSTANCES && !slot; i++) {
+    if (g_instances[i].key == data.key || !g_instances[i].key) {
+      slot = &g_instances[i];
+    }
+  }
+  if (slot) {
+    *slot = data;
+  }
+  pthread_mutex_unlock(&g_instances_mutex);
+  if (!slot) {
+    WP_LOG("create_instance: more than %d live instances, not tracking %p",
+           WP_MAX_INSTANCES, (void *)instance);
+  }
+}
+
+static void instance_unregister(void *key) {
+  pthread_mutex_lock(&g_instances_mutex);
+  for (size_t i = 0; i < WP_MAX_INSTANCES; i++) {
+    if (g_instances[i].key == key) {
+      memset(&g_instances[i], 0, sizeof(g_instances[i]));
+    }
+  }
+  pthread_mutex_unlock(&g_instances_mutex);
+}
+
+/* the instance a dispatchable handle (instance or physical device) belongs
+ * to; NULL handle: any live instance */
+static bool instance_lookup(const void *handle, wp_instance_data_t *out) {
+  void *key = handle ? wp_dispatch_key(handle) : NULL;
+  bool found = false;
+  pthread_mutex_lock(&g_instances_mutex);
+  for (size_t i = 0; i < WP_MAX_INSTANCES && !found; i++) {
+    if (g_instances[i].key && (!key || g_instances[i].key == key)) {
+      *out = g_instances[i];
+      found = true;
+    }
+  }
+  pthread_mutex_unlock(&g_instances_mutex);
+  return found;
 }
 
 /* Parses "major:minor" (e.g. "226:1") */
@@ -189,7 +243,8 @@ static bool parse_preferred_render_node(int64_t *out_major,
 /* best effort */
 static bool query_render_node(VkPhysicalDevice pd,
                               VkPhysicalDeviceDrmPropertiesEXT *out) {
-  if (!g_get_physical_device_properties2) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(pd, &inst) || !inst.get_physical_device_properties2) {
     return false;
   }
   memset(out, 0, sizeof(*out));
@@ -198,18 +253,19 @@ static bool query_render_node(VkPhysicalDevice pd,
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
       .pNext = out,
   };
-  g_get_physical_device_properties2(pd, &props2);
+  inst.get_physical_device_properties2(pd, &props2);
   return out->hasRender;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
 wp_EnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysicalDeviceCount,
                             VkPhysicalDevice *pPhysicalDevices) {
-  if (!g_next_enumerate_physical_devices) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(instance, &inst) || !inst.enumerate_physical_devices) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  VkResult res = g_next_enumerate_physical_devices(
-      instance, pPhysicalDeviceCount, pPhysicalDevices);
+  VkResult res = inst.enumerate_physical_devices(instance, pPhysicalDeviceCount,
+                                                 pPhysicalDevices);
   if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
     return res;
   }
@@ -252,10 +308,12 @@ wp_EnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysicalDeviceCount,
 static VKAPI_ATTR VkResult VKAPI_CALL wp_EnumeratePhysicalDeviceGroups(
     VkInstance instance, uint32_t *pPhysicalDeviceGroupCount,
     VkPhysicalDeviceGroupProperties *pPhysicalDeviceGroupProperties) {
-  if (!g_next_enumerate_physical_device_groups) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(instance, &inst) ||
+      !inst.enumerate_physical_device_groups) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  VkResult res = g_next_enumerate_physical_device_groups(
+  VkResult res = inst.enumerate_physical_device_groups(
       instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
   if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
     return res;
@@ -272,8 +330,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL wp_EnumeratePhysicalDeviceGroups(
   uint32_t count = *pPhysicalDeviceGroupCount;
   bool found_preferred = false;
   for (uint32_t i = 0; i < count && !found_preferred; i++) {
-    VkPhysicalDeviceGroupProperties *group =
-        &pPhysicalDeviceGroupProperties[i];
+    VkPhysicalDeviceGroupProperties *group = &pPhysicalDeviceGroupProperties[i];
     for (uint32_t d = 0; d < group->physicalDeviceCount; d++) {
       VkPhysicalDeviceDrmPropertiesEXT drm;
       if (!query_render_node(group->physicalDevices[d], &drm)) {
@@ -306,35 +363,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL wp_EnumeratePhysicalDeviceGroups(
 static VKAPI_ATTR VkResult VKAPI_CALL wp_CreateXlibSurfaceKHR(
     VkInstance instance, const wp_xlib_surface_create_info_t *pCreateInfo,
     const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface) {
-  if (!g_next_create_xlib_surface_khr) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(instance, &inst) || !inst.create_xlib_surface_khr) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  VkResult res = g_next_create_xlib_surface_khr(instance, pCreateInfo,
-                                                pAllocator, pSurface);
+  VkResult res =
+      inst.create_xlib_surface_khr(instance, pCreateInfo, pAllocator, pSurface);
   if (res == VK_SUCCESS && wp_capture_is_target_process()) {
     wp_surface_xid_register(*pSurface, pCreateInfo->window);
   }
   return res;
 }
 
-bool wp_global_instance_get_memory_properties(
-    VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *out) {
-  if (!g_get_physical_device_memory_properties) {
+bool wp_instance_get_memory_properties(VkPhysicalDevice pd,
+                                       VkPhysicalDeviceMemoryProperties *out) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(pd, &inst) ||
+      !inst.get_physical_device_memory_properties) {
     return false;
   }
-  g_get_physical_device_memory_properties(pd, out);
+  inst.get_physical_device_memory_properties(pd, out);
   return true;
 }
 
-bool wp_global_instance_get_format_properties2(VkPhysicalDevice pd,
-                                               VkFormat format,
-                                               VkFormatProperties2 *out) {
-  if (!g_get_physical_device_format_properties2) {
+bool wp_instance_get_format_properties2(VkPhysicalDevice pd, VkFormat format,
+                                        VkFormatProperties2 *out) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(pd, &inst) ||
+      !inst.get_physical_device_format_properties2) {
     return false;
   }
   VkFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
   props.pNext = out->pNext;
-  g_get_physical_device_format_properties2(pd, format, &props);
+  inst.get_physical_device_format_properties2(pd, format, &props);
   *out = props;
   return true;
 }
@@ -426,34 +487,27 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateInstance(
     }
   }
 
-  VkResult res =
-      next_create_instance(&modified_info, pAllocator, pInstance);
+  VkResult res = next_create_instance(&modified_info, pAllocator, pInstance);
   free(extension_ptrs);
   free(available_extensions);
   if (res != VK_SUCCESS) {
     return res;
   }
 
-  wp_global_instance_set(*pInstance, next_gipa);
+  instance_register(*pInstance, next_gipa);
   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL wp_DestroyInstance(
     VkInstance instance, const VkAllocationCallbacks *pAllocator) {
-  if (g_next_destroy_instance) {
-    g_next_destroy_instance(instance, pAllocator);
+  if (!instance) {
+    return;
   }
-  if (instance == g_instance) {
-    g_instance = VK_NULL_HANDLE;
-    g_next_gipa = NULL;
-    g_next_destroy_instance = NULL;
-    g_get_physical_device_memory_properties = NULL;
-    g_get_physical_device_format_properties2 = NULL;
-    g_get_physical_device_properties2 = NULL;
-    g_get_physical_device_properties = NULL;
-    g_next_enumerate_physical_devices = NULL;
-    g_next_enumerate_physical_device_groups = NULL;
-    g_next_create_xlib_surface_khr = NULL;
+  wp_instance_data_t inst;
+  bool found = instance_lookup(instance, &inst);
+  instance_unregister(wp_dispatch_key(instance));
+  if (found && inst.destroy_instance) {
+    inst.destroy_instance(instance, pAllocator);
   }
 }
 
@@ -477,8 +531,10 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
       layer_info->u.pLayerInfo->pfnNextGetDeviceProcAddr;
   layer_info->u.pLayerInfo = layer_info->u.pLayerInfo->pNext;
 
-  PFN_vkCreateDevice next_create_device =
-      (PFN_vkCreateDevice)next_gipa(g_instance, "vkCreateDevice");
+  wp_instance_data_t inst;
+  bool have_instance = instance_lookup(physicalDevice, &inst);
+  PFN_vkCreateDevice next_create_device = (PFN_vkCreateDevice)next_gipa(
+      have_instance ? inst.instance : VK_NULL_HANDLE, "vkCreateDevice");
   if (!next_create_device) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
@@ -525,11 +581,12 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
     return res;
   }
 
-  if (wp_capture_is_target_process() && g_get_physical_device_properties) {
+  if (wp_capture_is_target_process() && have_instance &&
+      inst.get_physical_device_properties) {
     VkPhysicalDeviceDrmPropertiesEXT drm;
     bool has_render_node = query_render_node(physicalDevice, &drm);
     VkPhysicalDeviceProperties props;
-    g_get_physical_device_properties(physicalDevice, &props);
+    inst.get_physical_device_properties(physicalDevice, &props);
     if (has_render_node) {
       WP_LOG("create_device: physical device \"%s\" (vendor=0x%04x "
              "device=0x%04x) render node=%" PRId64 ":%" PRId64,
@@ -593,8 +650,9 @@ vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     }
   }
 
-  if (!g_next_gipa) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(instance, &inst) || !inst.next_gipa) {
     return NULL;
   }
-  return g_next_gipa(instance, pName);
+  return inst.next_gipa(instance, pName);
 }

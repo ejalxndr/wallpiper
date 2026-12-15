@@ -201,8 +201,8 @@ bool wp_instance_find_memory_type(wp_device_data_t *device_data,
                                   VkMemoryPropertyFlags flags,
                                   uint32_t *out_index) {
   VkPhysicalDeviceMemoryProperties props;
-  if (!wp_global_instance_get_memory_properties(device_data->physical_device,
-                                                &props)) {
+  if (!wp_instance_get_memory_properties(device_data->physical_device,
+                                         &props)) {
     return false;
   }
   for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
