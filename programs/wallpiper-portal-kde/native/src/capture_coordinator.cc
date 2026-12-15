@@ -171,6 +171,12 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
         this, [this, path]() { handleNativeVideo(path); },
         Qt::BlockingQueuedConnection);
   });
+  m_ctlListener->setVideoSettingsHandler(
+      [this](const WallpiperProtocol::VideoSettings &settings) {
+        QMetaObject::invokeMethod(
+            this, [this, settings]() { handleNativeVideoSettings(settings); },
+            Qt::BlockingQueuedConnection);
+      });
   m_ctlListener->setCaptureHandler(
       [this](uint32_t channel, const QString &path, QString &err) -> bool {
         return captureChannel(channel, path, err);
@@ -197,6 +203,7 @@ void CaptureCoordinator::registerItem(WallpaperCaptureItem *item) {
   }
   m_items.push_back(item);
   item->setNativeVideo(m_nativeVideo);
+  item->setNativeVideoSettings(m_videoSettings);
   ensureSocketsBound();
   reevaluateActiveItem();
   retryPendingBufs();
@@ -236,6 +243,10 @@ void CaptureCoordinator::reevaluateActiveItem() {
   }
   if (!candidate && !m_items.empty()) {
     candidate = m_items.front();
+  }
+  /* every screen plays the native video, but only one plays its audio */
+  for (auto *item : m_items) {
+    item->setNativeAudioOwner(item == candidate);
   }
   if (candidate == m_primaryItem) {
     return;
@@ -476,6 +487,17 @@ void CaptureCoordinator::handleNativeVideo(const QString &path) {
   }
   qInfo() << "[ctl] native video ->"
           << (path.isEmpty() ? QStringLiteral("off") : path);
+}
+
+void CaptureCoordinator::handleNativeVideoSettings(
+    const WallpiperProtocol::VideoSettings &settings) {
+  m_videoSettings = settings;
+  for (auto *item : m_items) {
+    item->setNativeVideoSettings(settings);
+  }
+  qInfo() << "[ctl] native video settings: volume" << settings.volume
+          << "fullscreen" << settings.fullscreen << "maximized"
+          << settings.maximized << "focus" << settings.focus;
 }
 
 bool CaptureCoordinator::captureChannel(uint32_t channel, const QString &path,

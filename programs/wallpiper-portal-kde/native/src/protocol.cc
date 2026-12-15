@@ -291,9 +291,56 @@ std::optional<CtlRequest> parseCtlRequest(const std::string &line) {
     return CtlRequest::Capture;
   if (trimmed == "VIDEO_OFF")
     return CtlRequest::VideoOff;
+  if (trimmed.rfind("VIDEO_SETTINGS ", 0) == 0)
+    return CtlRequest::VideoSettings;
   if (trimmed.rfind("VIDEO ", 0) == 0)
     return CtlRequest::Video;
   return std::nullopt;
+}
+
+std::optional<VideoSettings>
+parseCtlRequestVideoSettings(const std::string &line) {
+  if (line.rfind("VIDEO_SETTINGS ", 0) != 0) {
+    return std::nullopt;
+  }
+  auto isRule = [](const std::string &value) {
+    return value == "run" || value == "pause" || value == "stop" ||
+           value == "mute";
+  };
+  VideoSettings settings;
+  std::istringstream stream(line.substr(15));
+  std::string pair;
+  while (stream >> pair) {
+    size_t eq = pair.find('=');
+    if (eq == std::string::npos) {
+      return std::nullopt;
+    }
+    std::string key = pair.substr(0, eq);
+    std::string value = pair.substr(eq + 1);
+    if (key == "volume") {
+      try {
+        size_t consumed = 0;
+        int volume = std::stoi(value, &consumed);
+        if (consumed != value.size() || volume < 0 || volume > 100) {
+          return std::nullopt;
+        }
+        settings.volume = volume;
+      } catch (const std::exception &) {
+        return std::nullopt;
+      }
+    } else if (isRule(value)) {
+      QString rule = QString::fromStdString(value);
+      if (key == "fullscreen") {
+        settings.fullscreen = rule;
+      } else if (key == "maximized") {
+        settings.maximized = rule;
+      } else if (key == "focus") {
+        settings.focus = rule;
+      }
+      /* unknown keys are ignored, for forward compatibility */
+    }
+  }
+  return settings;
 }
 
 std::optional<QString> parseCtlRequestVideo(const std::string &line) {
@@ -378,6 +425,7 @@ std::string encodeCtlRequest(CtlRequest request) {
     return "RENDER_NODE\n";
   case CtlRequest::Capture:
   case CtlRequest::Video:
+  case CtlRequest::VideoSettings:
     return {};
   case CtlRequest::VideoOff:
     return "VIDEO_OFF\n";

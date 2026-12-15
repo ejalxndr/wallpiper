@@ -87,6 +87,10 @@ void CtlListener::setVideoHandler(VideoHandler handler) {
   m_videoHandler = std::move(handler);
 }
 
+void CtlListener::setVideoSettingsHandler(VideoSettingsHandler handler) {
+  m_videoSettingsHandler = std::move(handler);
+}
+
 void CtlListener::run() {
   const std::string path =
       WallpiperProtocol::ctlSocketPath(m_portalName).toStdString();
@@ -226,6 +230,17 @@ void CtlListener::handleConnection(int clientFd) {
       response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
     } else if (m_videoHandler) {
       m_videoHandler(*path);
+      response = WallpiperProtocol::CtlResponseOk{};
+    }
+    break;
+  }
+  case WallpiperProtocol::CtlRequest::VideoSettings: {
+    auto settings = WallpiperProtocol::parseCtlRequestVideoSettings(line);
+    if (!settings) {
+      response =
+          WallpiperProtocol::CtlResponseErr{"malformed video settings request"};
+    } else if (m_videoSettingsHandler) {
+      m_videoSettingsHandler(*settings);
       response = WallpiperProtocol::CtlResponseOk{};
     }
     break;

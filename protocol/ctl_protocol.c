@@ -636,16 +636,9 @@ void wp_ctl_listener_reply(wp_ctl_listener_t *listener, uint32_t generation,
   pthread_mutex_unlock(&listener->mutex);
 }
 
-bool wp_send_ctl_video_request(const char *portal_name, const char *path,
-                               wp_ctl_response_t *out) {
-  char req_line[WP_CTL_CAPTURE_PATH_MAX + 32];
-  int n = path ? snprintf(req_line, sizeof(req_line), "VIDEO %s\n", path)
-               : snprintf(req_line, sizeof(req_line), "VIDEO_OFF\n");
-  if (n <= 0 || (size_t)n >= sizeof(req_line) ||
-      (path && strchr(path, '\n'))) {
-    return false;
-  }
-
+/* sends one request line and parses the one-line reply */
+static bool send_ctl_line(const char *portal_name, const char *line,
+                          wp_ctl_response_t *out) {
   char sock_path[256];
   if (!wp_ctl_socket_path(portal_name, sock_path, sizeof(sock_path))) {
     return false;
@@ -659,8 +652,8 @@ bool wp_send_ctl_video_request(const char *portal_name, const char *path,
     return false;
   }
 
-  size_t req_len = strlen(req_line);
-  if (write(sock, req_line, req_len) != (ssize_t)req_len) {
+  size_t len = strlen(line);
+  if (write(sock, line, len) != (ssize_t)len) {
     close(sock);
     return false;
   }
@@ -672,4 +665,42 @@ bool wp_send_ctl_video_request(const char *portal_name, const char *path,
     return false;
   }
   return wp_ctl_response_parse(resp_line, out);
+}
+
+bool wp_send_ctl_video_request(const char *portal_name, const char *path,
+                               wp_ctl_response_t *out) {
+  char req_line[WP_CTL_CAPTURE_PATH_MAX + 32];
+  int n = path ? snprintf(req_line, sizeof(req_line), "VIDEO %s\n", path)
+               : snprintf(req_line, sizeof(req_line), "VIDEO_OFF\n");
+  if (n <= 0 || (size_t)n >= sizeof(req_line) ||
+      (path && strchr(path, '\n'))) {
+    return false;
+  }
+  return send_ctl_line(portal_name, req_line, out);
+}
+
+static bool is_playback_rule(const char *rule) {
+  return strcmp(rule, "run") == 0 || strcmp(rule, "pause") == 0 ||
+         strcmp(rule, "stop") == 0 || strcmp(rule, "mute") == 0;
+}
+
+bool wp_send_ctl_video_settings(const char *portal_name,
+                                const wp_ctl_video_settings_t *settings,
+                                wp_ctl_response_t *out) {
+  if (settings->volume < 0 || settings->volume > 100 ||
+      !is_playback_rule(settings->fullscreen) ||
+      !is_playback_rule(settings->maximized) ||
+      !is_playback_rule(settings->focus)) {
+    return false;
+  }
+  char line[128];
+  int n = snprintf(line, sizeof(line),
+                   "VIDEO_SETTINGS volume=%d fullscreen=%s maximized=%s "
+                   "focus=%s\n",
+                   settings->volume, settings->fullscreen,
+                   settings->maximized, settings->focus);
+  if (n <= 0 || (size_t)n >= sizeof(line)) {
+    return false;
+  }
+  return send_ctl_line(portal_name, line, out);
 }

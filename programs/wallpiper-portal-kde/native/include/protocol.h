@@ -107,6 +107,7 @@ enum class CtlRequest {
   RenderNode,
   Video,
   VideoOff,
+  VideoSettings,
 };
 
 std::optional<CtlRequest> parseCtlRequest(const std::string &line);
@@ -115,6 +116,19 @@ std::string encodeCtlRequest(CtlRequest request);
 /* Only valid to call when parseCtlRequest() returned CtlRequest::Video;
  * returns the file path to play natively. */
 std::optional<QString> parseCtlRequestVideo(const std::string &line);
+
+/* How native video playback follows Wallpaper Engine's settings. Rules are
+ * Wallpaper Engine's playback values: "run", "pause", "stop" or "mute". */
+struct VideoSettings {
+  int volume = 0; /* 0-100 */
+  QString fullscreen = QStringLiteral("run");
+  QString maximized = QStringLiteral("run");
+  QString focus = QStringLiteral("run");
+};
+
+/* Only valid to call when parseCtlRequest() returned
+ * CtlRequest::VideoSettings */
+std::optional<VideoSettings> parseCtlRequestVideoSettings(const std::string &line);
 
 struct CtlRequestCapture {
   uint32_t channel = 0;
