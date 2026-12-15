@@ -216,6 +216,12 @@ void wp_renderer_spawn(void) {
   wp_pid_list_t pre_spawn_renderers;
   wp_find_renderer_pids(&pre_spawn_renderers);
 
+  /* a report from a previous session would describe the wrong wallpaper */
+  char report_path[1024];
+  if (wp_wallpaper_report_path(report_path, sizeof(report_path))) {
+    unlink(report_path);
+  }
+
   int logfd =
       open("/tmp/wallpiperd-renderer.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (logfd < 0) {
@@ -327,6 +333,10 @@ void wp_renderer_spawn(void) {
     if (wp_menu_command_path(win_path, sizeof(win_path)) &&
         wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
       setenv("WALLPIPER_MENU_COMMAND_FILE", win_out, 1);
+    }
+    if (wp_wallpaper_report_path(win_path, sizeof(win_path)) &&
+        wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
+      setenv("WALLPIPER_WALLPAPER_FILE", win_out, 1);
     }
 
     execl(proton, proton, "run", we_exe, (char *)NULL);

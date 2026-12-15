@@ -23,6 +23,7 @@
 
 #include "native_video.h"
 
+#include "config.h"
 #include "process.h"
 
 #include <dirent.h>
@@ -40,6 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cJSON.h"
 #include "wallpiper/ctl_protocol.h"
 #include "wallpiper/steam_paths.h"
 
@@ -52,8 +54,8 @@
 /* Some videos can't be paused at all (Wallpaper Engine's Media Foundation
  * thread is saturated and never processes the command); don't keep spawning
  * control clients for those. */
-#define WP_NATIVE_VIDEO_REPAUSE_MAX 3
-#define WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS 12
+#define WP_NATIVE_VIDEO_REPAUSE_MAX 5
+#define WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS 8
 
 static const char *const k_video_exts[] = {".mp4", ".m4v", ".webm", ".mkv",
                                            ".mov", ".avi", ".wmv"};
@@ -105,48 +107,159 @@ static bool has_video_ext(const char *path) {
   return false;
 }
 
-/* The video file Wallpaper Engine currently has open, if any. While a video
- * wallpaper is active (playing or paused), the renderer keeps it open. With
- * several open, the lexicographically first is used so the choice is stable. */
-static bool find_open_video(int pid, char *out, size_t out_len) {
+#define WP_MAX_OPEN_FILES 128
+#define WP_PATH_MAX 1024
+
+typedef struct {
+  int count;
+  char paths[WP_MAX_OPEN_FILES][WP_PATH_MAX];
+} open_files_t;
+
+/* regular files the renderer has open (absolute paths) */
+static void collect_open_files(int pid, open_files_t *out) {
+  out->count = 0;
   char dir_path[64];
   snprintf(dir_path, sizeof(dir_path), "/proc/%d/fd", pid);
   DIR *dir = opendir(dir_path);
   if (!dir) {
-    return false;
+    return;
   }
-
-  bool found = false;
   struct dirent *entry;
-  while ((entry = readdir(dir)) != NULL) {
+  while ((entry = readdir(dir)) != NULL && out->count < WP_MAX_OPEN_FILES) {
     if (entry->d_name[0] == '.') {
       continue;
     }
     char link_path[64 + sizeof(entry->d_name)];
     snprintf(link_path, sizeof(link_path), "%s/%s", dir_path, entry->d_name);
-    char target[1024];
-    ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+    char *target = out->paths[out->count];
+    ssize_t n = readlink(link_path, target, WP_PATH_MAX - 1);
     if (n <= 0) {
       continue;
     }
     target[n] = '\0';
-    if (target[0] != '/' || !has_video_ext(target)) {
-      continue;
-    }
-    struct stat st;
-    if (stat(target, &st) != 0 || !S_ISREG(st.st_mode)) {
-      continue;
-    }
-    if (!found || strcmp(target, out) < 0) {
-      if ((size_t)n >= out_len) {
-        continue;
-      }
-      memcpy(out, target, (size_t)n + 1);
-      found = true;
+    if (target[0] == '/') {
+      out->count++;
     }
   }
   closedir(dir);
-  return found;
+}
+
+static bool is_video_file(const char *path) {
+  struct stat st;
+  return has_video_ext(path) && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/* Fallback when the selected wallpaper can't be determined: the video file
+ * the renderer has open. With several open, the lexicographically first is
+ * used so the choice is stable. */
+static bool pick_open_video(const open_files_t *files, char *out,
+                            size_t out_len) {
+  const char *best = NULL;
+  for (int i = 0; i < files->count; i++) {
+    if (is_video_file(files->paths[i]) &&
+        (!best || strcmp(files->paths[i], best) < 0)) {
+      best = files->paths[i];
+    }
+  }
+  if (!best || strlen(best) >= out_len) {
+    return false;
+  }
+  snprintf(out, out_len, "%s", best);
+  return true;
+}
+
+/*
+ * The wallpaper Wallpaper Engine is showing, as reported by the dwmapi shim:
+ * it records the project.json Wallpaper Engine opens whenever it loads a
+ * wallpaper (see loader/coff/wallpaper_tracker.c). Open files alone aren't
+ * enough: picking a wallpaper while Wallpaper Engine is paused leaves the
+ * old video open, and scenes aren't kept open at all.
+ */
+typedef struct {
+  bool known; /* a report has been seen */
+  struct timespec mtime;
+  char video[WP_PATH_MAX]; /* "" when the wallpaper isn't a video */
+} report_t;
+
+/* "Z:\\home\\x\\y" or "Z:/home/x/y" -> "/home/x/y" */
+static bool windows_to_unix_path(const char *in, char *out, size_t out_len) {
+  if (!in || (in[0] != 'Z' && in[0] != 'z') || in[1] != ':') {
+    return false;
+  }
+  size_t n = strlen(in + 2);
+  if (n == 0 || n >= out_len) {
+    return false;
+  }
+  for (size_t i = 0; i <= n; i++) {
+    char c = in[2 + i];
+    out[i] = c == '\\' ? '/' : c;
+  }
+  return out[0] == '/';
+}
+
+static char *read_file(const char *path, size_t max) {
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    return NULL;
+  }
+  char *buf = malloc(max + 1);
+  size_t len = buf ? fread(buf, 1, max, f) : 0;
+  fclose(f);
+  if (buf) {
+    buf[len] = '\0';
+  }
+  return buf;
+}
+
+/* video file of a wallpaper, from its project.json; "" if not a video */
+static void project_video(const char *project_json, char *out, size_t out_len) {
+  out[0] = '\0';
+  char *text = read_file(project_json, 1u << 20);
+  cJSON *root = text ? cJSON_Parse(text) : NULL;
+  free(text);
+  if (!root) {
+    return;
+  }
+  const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+  const cJSON *file = cJSON_GetObjectItemCaseSensitive(root, "file");
+  if (cJSON_IsString(type) && strcasecmp(type->valuestring, "video") == 0 &&
+      cJSON_IsString(file) && file->valuestring[0] &&
+      !strstr(file->valuestring, "..")) {
+    const char *slash = strrchr(project_json, '/');
+    int dir_len = slash ? (int)(slash - project_json) : 0;
+    char path[WP_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%.*s/%s", dir_len, project_json,
+                     file->valuestring);
+    if (n > 0 && (size_t)n < sizeof(path) && is_video_file(path) &&
+        (size_t)n < out_len) {
+      memcpy(out, path, (size_t)n + 1);
+    }
+  }
+  cJSON_Delete(root);
+}
+
+static void refresh_report(report_t *rep) {
+  char path[1024];
+  struct stat st;
+  if (!wp_wallpaper_report_path(path, sizeof(path)) || stat(path, &st) != 0) {
+    return;
+  }
+  if (rep->known && st.st_mtim.tv_sec == rep->mtime.tv_sec &&
+      st.st_mtim.tv_nsec == rep->mtime.tv_nsec) {
+    return;
+  }
+  char *text = read_file(path, WP_PATH_MAX);
+  if (!text) {
+    return;
+  }
+  text[strcspn(text, "\r\n")] = '\0';
+  char project_json[WP_PATH_MAX];
+  if (windows_to_unix_path(text, project_json, sizeof(project_json))) {
+    project_video(project_json, rep->video, sizeof(rep->video));
+    rep->known = true;
+    rep->mtime = st.st_mtim;
+  }
+  free(text);
 }
 
 /* Runs `wallpiperctl <command>` (pause/play), which forwards it to Wallpaper
@@ -226,8 +339,9 @@ static void *watch_main(void *arg) {
     return NULL;
   }
 
-  char current[1024] = "";
+  char current[WP_PATH_MAX] = "";
   bool we_paused = false;
+  static report_t report;
   long ticks_per_sec = sysconf(_SC_CLK_TCK);
   long long cpu_history[WP_NATIVE_VIDEO_CPU_WINDOW_POLLS + 1];
   int cpu_samples = 0;
@@ -240,9 +354,17 @@ static void *watch_main(void *arg) {
 
     wp_pid_list_t renderers;
     wp_find_renderer_pids(&renderers);
-    char video[1024] = "";
+    char video[WP_PATH_MAX] = "";
     if (renderers.count > 0) {
-      find_open_video(renderers.pids[0], video, sizeof(video));
+      refresh_report(&report);
+      if (report.known) {
+        snprintf(video, sizeof(video), "%s", report.video);
+      } else {
+        /* older shim without the wallpaper report */
+        static open_files_t files;
+        collect_open_files(renderers.pids[0], &files);
+        pick_open_video(&files, video, sizeof(video));
+      }
     }
     if (strcmp(video, current) == 0) {
       if (!we_paused || renderers.count == 0) {
@@ -292,7 +414,10 @@ static void *watch_main(void *arg) {
     }
     cpu_samples = 0;
     repause_attempts = 0;
-    polls_since_pause = 0;
+    /* the pause sent on a switch often lands while Wallpaper Engine is still
+     * loading the video and gets lost; allow the first retry as soon as the
+     * CPU window has filled */
+    polls_since_pause = WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS;
 
     if (video[0]) {
       printf("native video: playing %s\n", video);
