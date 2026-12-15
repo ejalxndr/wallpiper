@@ -22,6 +22,9 @@
  */
 
 #include "tray.h"
+
+#include "color_scheme.h"
+#include "tray_glyph.h"
 #include "tray_internal.h"
 
 #include <dbus/dbus.h>
@@ -44,6 +47,11 @@
 #define MENU_REFRESH_SETTLE_MS 80
 #define WP_TRAY_PREWARM_MAX_SEC 60
 
+/* sizes offered to the tray host, which picks the best fit */
+static const int32_t WP_TRAY_GLYPH_SIZES[] = {16, 22, 24, 32, 48, 64};
+#define WP_TRAY_GLYPH_SIZE_COUNT                                               \
+  (sizeof(WP_TRAY_GLYPH_SIZES) / sizeof(WP_TRAY_GLYPH_SIZES[0]))
+
 #define WP_TRAY_MAX_MENU_DEPTH 8
 #define WP_TRAY_MAX_ID_SLOTS 2048
 
@@ -63,6 +71,12 @@ typedef struct {
   int32_t icon_height;
   uint8_t *icon_argb;
   char tooltip[256];
+
+  /* sharp icon derived from Wallpaper Engine's application icon, rendered
+   * at several sizes in the desktop's text color; used over icon_argb */
+  wp_tray_glyph_t glyph;
+  wp_color_scheme_t color_scheme;
+  uint8_t *glyph_pixmaps[WP_TRAY_GLYPH_SIZE_COUNT];
 
   wp_tray_entries_t entries;
   uint64_t generation;
@@ -185,6 +199,50 @@ static void append_variant_string_array(DBusMessageIter *parent,
   dbus_message_iter_close_container(parent, &variant_iter);
 }
 
+static void append_pixmap(DBusMessageIter *array_iter, int32_t width,
+                          int32_t height, const uint8_t *argb) {
+  DBusMessageIter struct_iter;
+  dbus_message_iter_open_container(array_iter, DBUS_TYPE_STRUCT, NULL,
+                                   &struct_iter);
+  dbus_message_iter_append_basic(&struct_iter, DBUS_TYPE_INT32, &width);
+  dbus_message_iter_append_basic(&struct_iter, DBUS_TYPE_INT32, &height);
+  DBusMessageIter bytes_iter;
+  dbus_message_iter_open_container(&struct_iter, DBUS_TYPE_ARRAY, "y",
+                                   &bytes_iter);
+  int n = (int)((size_t)width * (size_t)height * 4);
+  if (n > 0) {
+    dbus_message_iter_append_fixed_array(&bytes_iter, DBUS_TYPE_BYTE, &argb, n);
+  }
+  dbus_message_iter_close_container(&struct_iter, &bytes_iter);
+  dbus_message_iter_close_container(array_iter, &struct_iter);
+}
+
+static bool have_glyph_locked(void) { return g_state.glyph_pixmaps[0] != NULL; }
+
+/* (re)renders the glyph in the text color of the current color scheme
+ * (Breeze's, like other tray icons) */
+static void render_glyph_pixmaps_locked(void) {
+  for (size_t i = 0; i < WP_TRAY_GLYPH_SIZE_COUNT; i++) {
+    free(g_state.glyph_pixmaps[i]);
+    g_state.glyph_pixmaps[i] = NULL;
+  }
+  if (!g_state.glyph.alpha) {
+    return;
+  }
+  bool dark = g_state.color_scheme == WP_COLOR_SCHEME_DARK;
+  uint8_t r = dark ? 0xfc : 0x23, g = dark ? 0xfc : 0x26,
+          b = dark ? 0xfc : 0x29;
+  for (size_t i = 0; i < WP_TRAY_GLYPH_SIZE_COUNT; i++) {
+    int32_t size = WP_TRAY_GLYPH_SIZES[i];
+    uint8_t *argb = malloc((size_t)size * size * 4);
+    if (!argb) {
+      break;
+    }
+    wp_tray_glyph_render(&g_state.glyph, size, r, g, b, argb);
+    g_state.glyph_pixmaps[i] = argb;
+  }
+}
+
 static void append_icon_pixmap_variant_locked(DBusMessageIter *parent,
                                               bool with_data) {
   DBusMessageIter variant_iter;
@@ -194,25 +252,15 @@ static void append_icon_pixmap_variant_locked(DBusMessageIter *parent,
   dbus_message_iter_open_container(&variant_iter, DBUS_TYPE_ARRAY, "(iiay)",
                                    &array_iter);
 
-  if (with_data && g_state.icon_argb) {
-    DBusMessageIter struct_iter;
-    dbus_message_iter_open_container(&array_iter, DBUS_TYPE_STRUCT, NULL,
-                                     &struct_iter);
-    dbus_message_iter_append_basic(&struct_iter, DBUS_TYPE_INT32,
-                                   &g_state.icon_width);
-    dbus_message_iter_append_basic(&struct_iter, DBUS_TYPE_INT32,
-                                   &g_state.icon_height);
-    DBusMessageIter bytes_iter;
-    dbus_message_iter_open_container(&struct_iter, DBUS_TYPE_ARRAY, "y",
-                                     &bytes_iter);
-    int n = (int)((size_t)g_state.icon_width * (size_t)g_state.icon_height * 4);
-    if (n > 0) {
-      const uint8_t *ptr = g_state.icon_argb;
-      dbus_message_iter_append_fixed_array(&bytes_iter, DBUS_TYPE_BYTE, &ptr,
-                                           n);
+  if (with_data && have_glyph_locked()) {
+    for (size_t i = 0; i < WP_TRAY_GLYPH_SIZE_COUNT && g_state.glyph_pixmaps[i];
+         i++) {
+      append_pixmap(&array_iter, WP_TRAY_GLYPH_SIZES[i], WP_TRAY_GLYPH_SIZES[i],
+                    g_state.glyph_pixmaps[i]);
     }
-    dbus_message_iter_close_container(&struct_iter, &bytes_iter);
-    dbus_message_iter_close_container(&array_iter, &struct_iter);
+  } else if (with_data && g_state.icon_argb) {
+    append_pixmap(&array_iter, g_state.icon_width, g_state.icon_height,
+                  g_state.icon_argb);
   }
 
   dbus_message_iter_close_container(&variant_iter, &array_iter);
@@ -273,7 +321,7 @@ static bool sni_append_property(DBusMessageIter *parent, const char *name) {
     append_variant_bool(parent, FALSE);
   } else if (strcmp(name, "IconName") == 0) {
     pthread_mutex_lock(&g_state.mutex);
-    bool has_icon = g_state.icon_argb != NULL;
+    bool has_icon = g_state.icon_argb != NULL || have_glyph_locked();
     pthread_mutex_unlock(&g_state.mutex);
     append_variant_string(parent,
                           has_icon ? "" : "preferences-desktop-wallpaper");
@@ -550,8 +598,8 @@ static void append_node_properties(DBusMessageIter *struct_iter,
   dbus_message_iter_close_container(struct_iter, &dict_iter);
 }
 
-static int32_t assign_dbus_id(bool is_separator, int32_t depth,
-                              uint32_t anchor, uint32_t ordinal) {
+static int32_t assign_dbus_id(bool is_separator, int32_t depth, uint32_t anchor,
+                              uint32_t ordinal) {
   for (size_t i = 0; i < g_state.id_slot_count; i++) {
     wp_tray_id_slot_t *s = &g_state.id_slots[i];
     if (s->is_separator == is_separator && s->depth == depth &&
@@ -1281,6 +1329,80 @@ static bool refresh_menu_from_win32(void) {
   return fetched;
 }
 
+void wp_tray_state_on_hires_icon(const wp_tray_icon_t *icon) {
+  wp_tray_glyph_t glyph;
+  if (!wp_tray_glyph_from_icon(icon->pixels_argb, icon->width, icon->height,
+                               &glyph)) {
+    printf("tray: no symbol found in the %dx%d application icon, using "
+           "Wallpaper Engine's tray icon\n",
+           (int)icon->width, (int)icon->height);
+    return;
+  }
+  printf("tray: drawing the tray icon from Wallpaper Engine's %dx%d "
+         "application icon\n",
+         (int)icon->width, (int)icon->height);
+  pthread_mutex_lock(&g_state.mutex);
+  wp_tray_glyph_free(&g_state.glyph);
+  g_state.glyph = glyph;
+  render_glyph_pixmaps_locked();
+  pthread_mutex_unlock(&g_state.mutex);
+  /* NewIcon follows with the tray icon */
+}
+
+static void set_color_scheme(wp_color_scheme_t scheme) {
+  pthread_mutex_lock(&g_state.mutex);
+  bool changed = scheme != g_state.color_scheme;
+  g_state.color_scheme = scheme;
+  if (changed) {
+    render_glyph_pixmaps_locked();
+  }
+  bool notify = changed && have_glyph_locked();
+  pthread_mutex_unlock(&g_state.mutex);
+  if (notify) {
+    emit_no_arg_signal(SNI_PATH, SNI_IFACE, "NewIcon");
+  }
+}
+
+/* org.freedesktop.portal.Settings SettingChanged for the color scheme */
+static DBusHandlerResult
+color_scheme_filter(DBusConnection *conn, DBusMessage *msg, void *user_data) {
+  (void)conn;
+  (void)user_data;
+  if (!dbus_message_is_signal(msg, "org.freedesktop.portal.Settings",
+                              "SettingChanged")) {
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  }
+  DBusMessageIter iter;
+  const char *ns = NULL, *key = NULL;
+  if (!dbus_message_iter_init(msg, &iter) ||
+      dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING) {
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  }
+  dbus_message_iter_get_basic(&iter, &ns);
+  if (!dbus_message_iter_next(&iter) ||
+      dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_STRING) {
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  }
+  dbus_message_iter_get_basic(&iter, &key);
+  if (strcmp(ns, "org.freedesktop.appearance") != 0 ||
+      strcmp(key, "color-scheme") != 0 || !dbus_message_iter_next(&iter)) {
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+  }
+  while (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_VARIANT) {
+    DBusMessageIter inner;
+    dbus_message_iter_recurse(&iter, &inner);
+    iter = inner;
+  }
+  if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_UINT32) {
+    dbus_uint32_t value = 0;
+    dbus_message_iter_get_basic(&iter, &value);
+    if (value <= WP_COLOR_SCHEME_LIGHT) {
+      set_color_scheme((wp_color_scheme_t)value);
+    }
+  }
+  return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+}
+
 void wp_tray_state_on_icon_changed(wp_tray_icon_t *icon) {
   pthread_mutex_lock(&g_state.mutex);
   free(g_state.icon_argb);
@@ -1328,6 +1450,7 @@ void wp_tray_spawn(void) {
   pthread_mutex_init(&g_state.mutex, NULL);
   pthread_cond_init(&g_state.entries_cond, NULL);
   g_state.icon_argb = NULL;
+  g_state.color_scheme = wp_desktop_color_scheme();
   g_state.entries.count = 0;
   g_state.generation = 0;
   g_state.revision = 0;
@@ -1377,6 +1500,17 @@ void wp_tray_spawn(void) {
                      &err);
   dbus_connection_add_filter(g_state.conn, name_owner_changed_filter, NULL,
                              NULL);
+
+  /* follow the desktop's color scheme, like other tray icons */
+  dbus_bus_add_match(g_state.conn,
+                     "type='signal',interface='org.freedesktop.portal."
+                     "Settings',member='SettingChanged',arg0='org.freedesktop."
+                     "appearance',arg1='color-scheme'",
+                     &err);
+  if (dbus_error_is_set(&err)) {
+    dbus_error_free(&err);
+  }
+  dbus_connection_add_filter(g_state.conn, color_scheme_filter, NULL, NULL);
 
   wp_tray_files_spawn_watchers();
 

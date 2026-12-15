@@ -27,6 +27,7 @@
 #include "menu.h"
 #include "pe_iat.h"
 #include "spawn.h"
+#include "taskbar_theme.h"
 #include "tray.h"
 #include "util.h"
 #include "waitobj.h"
@@ -105,6 +106,9 @@ void install_progman_hook(void) {
   if (!running_as_wallpaper64()) {
     return;
   }
+
+  /* before Wallpaper Engine creates its tray icon */
+  install_taskbar_theme();
 
   FARPROC orig = patch_iat(GetModuleHandleW(NULL), "USER32.dll", "FindWindowW",
                            (FARPROC)(void *)fake_FindWindowW);
