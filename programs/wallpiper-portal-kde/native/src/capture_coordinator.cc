@@ -390,10 +390,77 @@ CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
   return nullptr;
 }
 
+/* Whether a buffer announced on a channel still belongs to the screen the
+ * channel is bound to. Wallpaper Engine numbers its channels in the order it
+ * creates its monitor windows, which differs between sessions (e.g. a video
+ * wallpaper's window comes up after a scene's). Only a clear mismatch
+ * counts: the position names another screen, or without a position, the
+ * size fits another screen but not this one. */
+bool CaptureCoordinator::itemFitsBuffer(WallpaperCaptureItem *item,
+                                        quint32 width, quint32 height,
+                                        bool hasGeometry, qint32 geomX,
+                                        qint32 geomY) const {
+  QScreen *screen = item->window() ? item->window()->screen() : nullptr;
+  if (!screen) {
+    return true;
+  }
+  double globalScale = xwaylandGlobalScale();
+  auto predictedRect = [globalScale](WallpaperCaptureItem *candidate)
+      -> std::optional<WallpiperProtocol::MonitorGeometry> {
+    std::optional<WallpiperProtocol::MonitorGeometry> geometry =
+        candidate->currentGeometry();
+    if (!geometry) {
+      return std::nullopt;
+    }
+    return predictedXWaylandRect(*geometry, globalScale);
+  };
+  auto positionFits = [&](WallpaperCaptureItem *candidate) {
+    auto predicted = predictedRect(candidate);
+    return predicted && nearlyEqual(predicted->x, geomX) &&
+           nearlyEqual(predicted->y, geomY);
+  };
+  auto sizeFits = [&](WallpaperCaptureItem *candidate) {
+    auto predicted = predictedRect(candidate);
+    return predicted && nearlyEqual(predicted->width, width) &&
+           nearlyEqual(predicted->height, height);
+  };
+  auto fitsOnlyOthers = [&](auto fits) {
+    if (fits(item)) {
+      return false;
+    }
+    for (auto *other : m_items) {
+      if (other != item && fits(other)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (hasGeometry) {
+    if (auto name = x11OutputForPosition(geomX, geomY)) {
+      return *name == screen->name();
+    }
+    if (fitsOnlyOthers(positionFits)) {
+      return false;
+    }
+  }
+  return !fitsOnlyOthers(sizeFits);
+}
+
 WallpaperCaptureItem *
 CaptureCoordinator::claimItem(uint32_t channel, quint32 width, quint32 height,
                               bool hasGeometry, qint32 geomX, qint32 geomY) {
   WallpaperCaptureItem *item = channelItem(channel);
+  if (item &&
+      !itemFitsBuffer(item, width, height, hasGeometry, geomX, geomY)) {
+    QScreen *screen = item->window() ? item->window()->screen() : nullptr;
+    qInfo() << "[coordinator] channel" << channel << "(" << width << "x"
+            << height << ") no longer belongs to screen"
+            << (screen ? screen->name() : QStringLiteral("<unknown>"))
+            << ", rebinding";
+    m_channelItems.erase(channel);
+    item = nullptr;
+  }
   if (!item && hasGeometry) {
     item = claimItemForPosition(channel, geomX, geomY);
   }
@@ -409,6 +476,13 @@ void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
                                    qint32 geomX, qint32 geomY, int fd,
                                    int syncFd) {
   uint32_t channel = slot / kCaptureSlotCount;
+  if (slot % kCaptureSlotCount == 0) {
+    qInfo() << "[coordinator] channel" << channel << "buffers" << width << "x"
+            << height
+            << (hasGeometry
+                    ? QStringLiteral("at %1,%2").arg(geomX).arg(geomY)
+                    : QStringLiteral("without position"));
+  }
   WallpaperCaptureItem *item =
       claimItem(channel, width, height, hasGeometry, geomX, geomY);
   if (item) {
@@ -489,6 +563,16 @@ void CaptureCoordinator::handleDetach() {
   for (auto *item : m_items) {
     item->requestDetach();
   }
+  /* the next Wallpaper Engine session may number its channels differently */
+  m_channelItems.clear();
+  for (auto &[slot, pending] : m_pendingBufs) {
+    ::close(pending.fd);
+    if (pending.syncFd >= 0) {
+      ::close(pending.syncFd);
+    }
+  }
+  m_pendingBufs.clear();
+  m_loggedDroppedChannels.clear();
   qInfo() << "[ctl] detached, released all buffers";
 }
 

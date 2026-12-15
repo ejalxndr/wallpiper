@@ -69,6 +69,9 @@ private:
                                          quint32 height);
   WallpaperCaptureItem *claimItemByOutputName(uint32_t channel,
                                               const QString &name);
+  bool itemFitsBuffer(WallpaperCaptureItem *item, quint32 width,
+                      quint32 height, bool hasGeometry, qint32 geomX,
+                      qint32 geomY) const;
   WallpaperCaptureItem *claimItem(uint32_t channel, quint32 width,
                                   quint32 height, bool hasGeometry,
                                   qint32 geomX, qint32 geomY);
