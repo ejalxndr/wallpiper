@@ -34,6 +34,7 @@ PROTOCOL_LIB := $(TARGET_DIR)/libwallpiper-protocol.a
 
 SRCS := \
 	cleanup.c \
+	color_scheme.c \
 	commands.c \
 	config.c \
 	dwmapi_shim.c \

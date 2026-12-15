@@ -23,6 +23,7 @@
 
 #include "renderer.h"
 
+#include "color_scheme.h"
 #include "config.h"
 #include "dwmapi_shim.h"
 #include "fonts.h"
@@ -237,6 +238,10 @@ void wp_renderer_spawn(void) {
     printf("warning: %s\n", err);
   }
 
+  /* Wallpaper Engine draws its tray icon for the Windows taskbar theme, which
+   * Wine leaves at light (a black icon); match the desktop's color scheme */
+  wp_color_scheme_t color_scheme = wp_desktop_color_scheme();
+
   uint32_t render_major = 0, render_minor = 0;
   bool have_render_node =
       wp_portal_current_render_node(&render_major, &render_minor);
@@ -303,6 +308,12 @@ void wp_renderer_spawn(void) {
       if (wp_ctl_socket_path(portal_name, ctl_socket, sizeof(ctl_socket))) {
         setenv("WALLPIPER_PORTAL_CTL_SOCKET", ctl_socket, 1);
       }
+    }
+
+    if (color_scheme != WP_COLOR_SCHEME_UNKNOWN) {
+      /* an explicit WALLPIPER_SYSTEM_LIGHT_THEME wins */
+      setenv("WALLPIPER_SYSTEM_LIGHT_THEME",
+             color_scheme == WP_COLOR_SCHEME_DARK ? "0" : "1", 0);
     }
 
     char cursor_path[1024];
