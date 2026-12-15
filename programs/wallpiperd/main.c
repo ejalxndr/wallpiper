@@ -33,6 +33,7 @@
 #include "cleanup.h"
 #include "commands.h"
 #include "config.h"
+#include "native_video.h"
 #include "portal.h"
 #include "renderer.h"
 #include "signals.h"
@@ -53,6 +54,12 @@ static void *readiness_wait_thread_main(void *arg) {
   (void)arg;
   wp_portal_wait_ready();
   wp_renderer_swap();
+
+  char portal_name[64];
+  char err[256];
+  if (wp_portal_name(portal_name, sizeof(portal_name), err, sizeof(err))) {
+    wp_native_video_start(portal_name);
+  }
   return NULL;
 }
 
@@ -227,6 +234,14 @@ static void print_help(void) {
       "      default: unset (no scaling override)\n"
       "      brief:   Forces N scale factor on Wallpaper Engine's\n"
       "               properties-panel process. Not auto-detected.\n"
+      "\n"
+      "  WALLPIPER_NATIVE_VIDEO\n"
+      "      default: 1 (enabled where the portal supports it; currently "
+      "KDE)\n"
+      "      brief:   Play video wallpapers natively in the portal "
+      "(GPU-decoded)\n"
+      "               and pause Wallpaper Engine while one is active. 0 "
+      "disables it.\n"
       "\n"
       "  WALLPIPER_TRAY_OPTS\n"
       "      default: native\n"

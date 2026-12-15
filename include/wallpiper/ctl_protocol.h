@@ -79,6 +79,46 @@ bool wp_send_ctl_request(const char *portal_name, wp_ctl_request_t request,
 bool wp_send_ctl_capture_request(const char *portal_name, uint32_t channel,
                                  const char *path, wp_ctl_response_t *out);
 
+/*
+ * Native video playback. Video wallpapers are played by the portal itself
+ * instead of through Wallpaper Engine. Requests address one of Wallpaper
+ * Engine's monitors: its index ("MonitorN") and its cell in Wallpaper
+ * Engine's monitor grid (column/row, from left/top), which the portal maps
+ * to its screens. Portals without native video support reply with an error.
+ */
+typedef struct {
+  int index;
+  int col;
+  int row;
+} wp_ctl_video_monitor_t;
+
+/* "VIDEO <index> <col> <row> <path>" */
+bool wp_send_ctl_video_play(const char *portal_name,
+                            const wp_ctl_video_monitor_t *monitor,
+                            const char *path, wp_ctl_response_t *out);
+/* "VIDEO_OFF <index> <col> <row>", or "VIDEO_OFF" (every monitor) when
+ * monitor is NULL */
+bool wp_send_ctl_video_off(const char *portal_name,
+                           const wp_ctl_video_monitor_t *monitor,
+                           wp_ctl_response_t *out);
+
+/* How a monitor's native video follows Wallpaper Engine's settings. Rules
+ * are Wallpaper Engine's playback values: "run", "pause", "stop" or
+ * "mute". */
+typedef struct {
+  int volume; /* 0-100, 0 = silent */
+  char fullscreen[8];
+  char maximized[8];
+  char focus[8];
+} wp_ctl_video_settings_t;
+
+/* "VIDEO_SETTINGS <index> <col> <row> volume=<0-100> fullscreen=<rule>
+ * maximized=<rule> focus=<rule>" */
+bool wp_send_ctl_video_settings(const char *portal_name,
+                                const wp_ctl_video_monitor_t *monitor,
+                                const wp_ctl_video_settings_t *settings,
+                                wp_ctl_response_t *out);
+
 typedef struct wp_ctl_listener wp_ctl_listener_t;
 typedef void (*wp_ctl_cursor_pos_fn)(void *ctx, wp_ctl_response_t *out);
 

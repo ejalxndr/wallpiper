@@ -29,6 +29,7 @@
 
 #include <QQuickItem>
 #include <QSGTexture>
+#include <QUrl>
 #include <qopengl.h>
 #include <qqmlintegration.h>
 
@@ -63,6 +64,18 @@ class WallpaperCaptureItem : public QQuickItem {
   QML_NAMED_ELEMENT(CaptureItem)
 
   Q_PROPERTY(bool debugEnabled READ debugEnabled NOTIFY debugEnabledChanged)
+  /* Video file the portal plays natively on top of the captured frames
+   * (empty when Wallpaper Engine isn't showing a video wallpaper). */
+  Q_PROPERTY(QUrl nativeVideo READ nativeVideo NOTIFY nativeVideoChanged)
+  /* Wallpaper Engine's settings for it: volume (0-1) and what to do while
+   * a window is fullscreen, maximized or focused ("run", "pause", "stop" or
+   * "mute") */
+  Q_PROPERTY(double nativeVolume READ nativeVolume NOTIFY nativeVideoSettingsChanged)
+  Q_PROPERTY(QString fullscreenRule READ fullscreenRule NOTIFY nativeVideoSettingsChanged)
+  Q_PROPERTY(QString maximizedRule READ maximizedRule NOTIFY nativeVideoSettingsChanged)
+  Q_PROPERTY(QString focusRule READ focusRule NOTIFY nativeVideoSettingsChanged)
+  /* the native video's audio plays from one screen only */
+  Q_PROPERTY(bool nativeAudioOwner READ nativeAudioOwner NOTIFY nativeAudioOwnerChanged)
   Q_PROPERTY(int displayFps READ displayFps NOTIFY statsChanged)
   Q_PROPERTY(int captureFps READ captureFps NOTIFY statsChanged)
   Q_PROPERTY(double lastFrameMs READ lastFrameMs NOTIFY statsChanged)
@@ -81,10 +94,19 @@ public:
   void clearDisplay();
   void requestDetach();
   void setDebugEnabled(bool enabled);
+  void setNativeVideo(const QUrl &url);
+  void setNativeVideoSettings(const WallpiperProtocol::VideoSettings &settings);
+  void setNativeAudioOwner(bool owner);
 
   std::shared_ptr<CaptureCompletion> beginCapture(const QString &path);
 
   bool debugEnabled() const { return m_debugEnabled; }
+  QUrl nativeVideo() const { return m_nativeVideo; }
+  double nativeVolume() const { return m_videoSettings.volume / 100.0; }
+  QString fullscreenRule() const { return m_videoSettings.fullscreen; }
+  QString maximizedRule() const { return m_videoSettings.maximized; }
+  QString focusRule() const { return m_videoSettings.focus; }
+  bool nativeAudioOwner() const { return m_nativeAudioOwner; }
   int displayFps() const { return m_displayFps; }
   int captureFps() const { return m_captureFps; }
   double lastFrameMs() const { return m_lastFrameMs; }
@@ -95,6 +117,9 @@ public:
 
 signals:
   void debugEnabledChanged();
+  void nativeVideoChanged();
+  void nativeVideoSettingsChanged();
+  void nativeAudioOwnerChanged();
   void statsChanged();
 
 protected:
@@ -180,6 +205,9 @@ private:
   std::optional<quint32> m_loggedFormat;
 
   bool m_debugEnabled = false;
+  QUrl m_nativeVideo;
+  WallpiperProtocol::VideoSettings m_videoSettings;
+  bool m_nativeAudioOwner = false;
   int m_displayFps = 0;
   int m_captureFps = 0;
   double m_lastFrameMs = 0.0;

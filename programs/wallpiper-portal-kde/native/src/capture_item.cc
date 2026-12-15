@@ -342,6 +342,28 @@ void WallpaperCaptureItem::setDebugEnabled(bool enabled) {
   emit debugEnabledChanged();
 }
 
+void WallpaperCaptureItem::setNativeVideo(const QUrl &url) {
+  if (m_nativeVideo == url) {
+    return;
+  }
+  m_nativeVideo = url;
+  emit nativeVideoChanged();
+}
+
+void WallpaperCaptureItem::setNativeVideoSettings(
+    const WallpiperProtocol::VideoSettings &settings) {
+  m_videoSettings = settings;
+  emit nativeVideoSettingsChanged();
+}
+
+void WallpaperCaptureItem::setNativeAudioOwner(bool owner) {
+  if (m_nativeAudioOwner == owner) {
+    return;
+  }
+  m_nativeAudioOwner = owner;
+  emit nativeAudioOwnerChanged();
+}
+
 std::optional<WallpiperProtocol::MonitorGeometry>
 WallpaperCaptureItem::currentGeometry() const {
   auto *win = window();

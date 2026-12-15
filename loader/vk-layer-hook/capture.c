@@ -127,8 +127,8 @@ static uint32_t compute_candidate_modifiers(wp_device_data_t *dd,
   };
   VkFormatProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
                                 .pNext = &modifier_list};
-  if (!wp_global_instance_get_format_properties2(dd->physical_device, format,
-                                                 &props2)) {
+  if (!wp_instance_get_format_properties2(dd->physical_device, format,
+                                          &props2)) {
     return 0;
   }
   uint32_t count = modifier_list.drmFormatModifierCount;
@@ -149,8 +149,7 @@ static uint32_t compute_candidate_modifiers(wp_device_data_t *dd,
   };
   VkFormatProperties2 props2b = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
                                  .pNext = &modifier_list2};
-  wp_global_instance_get_format_properties2(dd->physical_device, format,
-                                            &props2b);
+  wp_instance_get_format_properties2(dd->physical_device, format, &props2b);
 
   const bool force_linear = wp_force_linear_modifier();
   uint32_t n = 0;

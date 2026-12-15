@@ -88,6 +88,22 @@ bool wp_menu_command_path(char *out, size_t out_len) {
   return fmt_ok(out, out_len, "%s/wallpiper-menu-command", temp_dir);
 }
 
+bool wp_wallpaper_report_path(char *out, size_t out_len) {
+  char temp_dir[512];
+  if (!wp_temp_dir(temp_dir, sizeof(temp_dir))) {
+    return false;
+  }
+  return fmt_ok(out, out_len, "%s/wallpiper-wallpaper", temp_dir);
+}
+
+bool wp_native_video_flag_path(char *out, size_t out_len) {
+  char temp_dir[512];
+  if (!wp_temp_dir(temp_dir, sizeof(temp_dir))) {
+    return false;
+  }
+  return fmt_ok(out, out_len, "%s/wallpiper-native-video", temp_dir);
+}
+
 static bool tray_opts_is(const char *value) {
   const char *v = getenv("WALLPIPER_TRAY_OPTS");
   return v && strcmp(v, value) == 0;

@@ -146,13 +146,11 @@ bool wp_instance_find_memory_type(wp_device_data_t *device_data,
                                   VkMemoryPropertyFlags flags,
                                   uint32_t *out_index);
 
-void wp_global_instance_set(VkInstance instance,
-                            PFN_vkGetInstanceProcAddr next_gipa);
-bool wp_global_instance_get_memory_properties(
-    VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *out);
-bool wp_global_instance_get_format_properties2(VkPhysicalDevice pd,
-                                               VkFormat format,
-                                               VkFormatProperties2 *out);
+/* call the next-in-chain function of the instance `pd` belongs to */
+bool wp_instance_get_memory_properties(VkPhysicalDevice pd,
+                                       VkPhysicalDeviceMemoryProperties *out);
+bool wp_instance_get_format_properties2(VkPhysicalDevice pd, VkFormat format,
+                                        VkFormatProperties2 *out);
 
 void wp_surface_xid_register(VkSurfaceKHR surface, unsigned long xid);
 bool wp_surface_xid_lookup(VkSurfaceKHR surface, unsigned long *out_xid);

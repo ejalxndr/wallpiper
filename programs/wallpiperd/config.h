@@ -32,6 +32,11 @@ bool wp_tray_icon_path(char *out, size_t out_len);
 bool wp_tray_click_path(char *out, size_t out_len);
 bool wp_menu_file_path(char *out, size_t out_len);
 bool wp_menu_command_path(char *out, size_t out_len);
+/* written by the dwmapi shim: project.json of the wallpaper being shown */
+bool wp_wallpaper_report_path(char *out, size_t out_len);
+/* exists while the portal plays video wallpapers natively; the dwmapi shim
+ * silences Wallpaper Engine's video audio then */
+bool wp_native_video_flag_path(char *out, size_t out_len);
 bool wp_tray_notray(void);
 bool wp_tray_passthrough(void);
 bool wp_cursor_pos_path(char *out, size_t out_len);

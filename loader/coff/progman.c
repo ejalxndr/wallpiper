@@ -29,6 +29,8 @@
 #include "spawn.h"
 #include "tray.h"
 #include "util.h"
+#include "video_audio.h"
+#include "wallpaper_tracker.h"
 #include "waitobj.h"
 #include "window_visibility.h"
 
@@ -127,4 +129,6 @@ void install_progman_hook(void) {
   install_spawn_hooks();
   install_cursor_hooks();
   install_window_visibility_hooks();
+  install_wallpaper_tracker();
+  install_video_audio_hooks();
 }
