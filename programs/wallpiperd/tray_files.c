@@ -422,6 +422,19 @@ static bool try_load_icon(const char *path, struct timespec *last_mtime,
   return true;
 }
 
+/* the shim writes the high resolution icon before the tray icon */
+static void icon_changed(wp_tray_icon_t *icon) {
+  static struct timespec hires_mtime = {0, -1};
+  char hires_path[1024];
+  wp_tray_icon_t hires;
+  if (wp_tray_hires_icon_path(hires_path, sizeof(hires_path)) &&
+      try_load_icon(hires_path, &hires_mtime, &hires)) {
+    wp_tray_state_on_hires_icon(&hires);
+    wp_tray_icon_release(&hires);
+  }
+  wp_tray_state_on_icon_changed(icon);
+}
+
 static void *icon_watcher_thread_main(void *arg) {
   (void)arg;
 
@@ -434,7 +447,7 @@ static void *icon_watcher_thread_main(void *arg) {
 
   wp_tray_icon_t icon;
   if (try_load_icon(path, &last_mtime, &icon)) {
-    wp_tray_state_on_icon_changed(&icon);
+    icon_changed(&icon);
   }
 
   char dir[900];
@@ -450,7 +463,7 @@ static void *icon_watcher_thread_main(void *arg) {
       nanosleep(&ts, NULL);
       wp_tray_icon_t polled_icon;
       if (try_load_icon(path, &last_mtime, &polled_icon)) {
-        wp_tray_state_on_icon_changed(&polled_icon);
+        icon_changed(&polled_icon);
       }
     }
   }
@@ -474,7 +487,7 @@ static void *icon_watcher_thread_main(void *arg) {
 
     wp_tray_icon_t new_icon;
     if (try_load_icon(path, &last_mtime, &new_icon)) {
-      wp_tray_state_on_icon_changed(&new_icon);
+      icon_changed(&new_icon);
     }
   }
 

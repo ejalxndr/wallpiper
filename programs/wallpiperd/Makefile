@@ -47,6 +47,7 @@ SRCS := \
 	signals.c \
 	tray_dbus.c \
 	tray_files.c \
+	tray_glyph.c \
 	vk_layer.c
 
 OBJS := $(addprefix $(OBJ_DIR)/,$(SRCS:.c=.o))

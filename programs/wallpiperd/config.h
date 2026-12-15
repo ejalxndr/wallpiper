@@ -29,6 +29,9 @@
 bool wp_renderer_pid_path(char *out, size_t out_len);
 bool wp_wrapper_pid_path(char *out, size_t out_len);
 bool wp_tray_icon_path(char *out, size_t out_len);
+/* Wallpaper Engine's application icon, written by the dwmapi shim, which the
+ * tray derives a high resolution icon from */
+bool wp_tray_hires_icon_path(char *out, size_t out_len);
 bool wp_tray_click_path(char *out, size_t out_len);
 bool wp_menu_file_path(char *out, size_t out_len);
 bool wp_menu_command_path(char *out, size_t out_len);

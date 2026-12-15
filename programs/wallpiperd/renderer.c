@@ -327,6 +327,10 @@ void wp_renderer_spawn(void) {
         wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
       setenv("WALLPIPER_TRAY_ICON_FILE", win_out, 1);
     }
+    if (wp_tray_hires_icon_path(win_path, sizeof(win_path)) &&
+        wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
+      setenv("WALLPIPER_TRAY_HIRES_ICON_FILE", win_out, 1);
+    }
     if (wp_tray_click_path(win_path, sizeof(win_path)) &&
         wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
       setenv("WALLPIPER_TRAY_CLICK_FILE", win_out, 1);
