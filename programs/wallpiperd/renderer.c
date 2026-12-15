@@ -338,6 +338,10 @@ void wp_renderer_spawn(void) {
         wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
       setenv("WALLPIPER_WALLPAPER_FILE", win_out, 1);
     }
+    if (wp_native_video_flag_path(win_path, sizeof(win_path)) &&
+        wp_to_windows_path(win_path, win_out, sizeof(win_out))) {
+      setenv("WALLPIPER_NATIVE_VIDEO_FLAG", win_out, 1);
+    }
 
     execl(proton, proton, "run", we_exe, (char *)NULL);
     _exit(127);

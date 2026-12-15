@@ -46,7 +46,8 @@ SRCS := \
 	waitobj.c \
 	spawn.c \
 	window_visibility.c \
-	wallpaper_tracker.c
+	wallpaper_tracker.c \
+	video_audio.c
 
 .PHONY: build build-tcc clean clean-tcc
 

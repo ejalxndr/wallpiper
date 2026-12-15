@@ -28,6 +28,10 @@
 
 FARPROC patch_iat(HMODULE image, const char *dll_name, const char *func_name,
                   FARPROC replacement);
+/* Same as patch_iat, for a delay-loaded import. Returns the previous entry
+ * (the loader's resolve thunk until the function is first called). */
+FARPROC patch_delay_iat(HMODULE image, const char *dll_name,
+                        const char *func_name, FARPROC replacement);
 int patch_iat_all_modules(const char *dll_name, const char *func_name,
                           FARPROC replacement, FARPROC *out_original);
 

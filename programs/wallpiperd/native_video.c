@@ -468,6 +468,23 @@ static const monitor_state_t *find_monitor(const desired_t *d, int index) {
   return NULL;
 }
 
+/* Tells the dwmapi shim whether video wallpapers are played natively, so it
+ * silences Wallpaper Engine's own copy of their audio. */
+static void set_native_video_flag(bool on) {
+  char path[1024];
+  if (!wp_native_video_flag_path(path, sizeof(path))) {
+    return;
+  }
+  if (!on) {
+    unlink(path);
+    return;
+  }
+  int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+  if (fd >= 0) {
+    close(fd);
+  }
+}
+
 /* Runs `wallpiperctl <command>` (pause/play), which forwards it to Wallpaper
  * Engine inside its Wine prefix. */
 static void we_control(const char *command) {
@@ -599,6 +616,7 @@ static void *watch_main(void *arg) {
     printf("native video: not supported by the %s portal, disabled\n", portal);
     return NULL;
   }
+  set_native_video_flag(true);
 
   static desired_t current, desired;
   static report_t report;
@@ -670,6 +688,7 @@ static void *watch_main(void *arg) {
         if (!apply(portal, &current, &desired, &current)) {
           printf("native video: not supported by the %s portal, disabled\n",
                  portal);
+          set_native_video_flag(false);
           if (we_paused) {
             we_control("play");
           }
@@ -743,6 +762,8 @@ static void *watch_main(void *arg) {
 }
 
 void wp_native_video_start(const char *portal_name) {
+  /* set once the portal confirms it plays videos */
+  set_native_video_flag(false);
   const char *env = getenv("WALLPIPER_NATIVE_VIDEO");
   if (env && strcmp(env, "0") == 0) {
     printf("native video: disabled by WALLPIPER_NATIVE_VIDEO=0\n");
@@ -762,6 +783,7 @@ void wp_native_video_start(const char *portal_name) {
 }
 
 void wp_native_video_stop(void) {
+  set_native_video_flag(false);
   pthread_mutex_lock(&g_mutex);
   bool playing = g_portal_playing;
   char portal[64];
