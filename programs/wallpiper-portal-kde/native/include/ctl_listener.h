@@ -49,10 +49,11 @@ public:
       std::function<bool(uint32_t channel, const QString &path, QString &err)>;
   using RenderNodeProvider =
       std::function<std::optional<std::pair<uint32_t, uint32_t>>()>;
-  /* empty path: stop native playback */
-  using VideoHandler = std::function<void(const QString &path)>;
+  /* monitor null: every monitor; empty path: stop native playback */
+  using VideoHandler = std::function<void(
+      const WallpiperProtocol::VideoMonitor *monitor, const QString &path)>;
   using VideoSettingsHandler =
-      std::function<void(const WallpiperProtocol::VideoSettings &)>;
+      std::function<void(const WallpiperProtocol::VideoSettingsRequest &)>;
 
   explicit CtlListener(QString portalName, QObject *parent = nullptr);
   ~CtlListener() override;

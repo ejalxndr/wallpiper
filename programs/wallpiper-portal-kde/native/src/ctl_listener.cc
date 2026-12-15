@@ -225,11 +225,11 @@ void CtlListener::handleConnection(int clientFd) {
     break;
   }
   case WallpiperProtocol::CtlRequest::Video: {
-    auto path = WallpiperProtocol::parseCtlRequestVideo(line);
-    if (!path) {
+    auto video = WallpiperProtocol::parseCtlRequestVideo(line);
+    if (!video) {
       response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
     } else if (m_videoHandler) {
-      m_videoHandler(*path);
+      m_videoHandler(&video->monitor, video->path);
       response = WallpiperProtocol::CtlResponseOk{};
     }
     break;
@@ -245,12 +245,16 @@ void CtlListener::handleConnection(int clientFd) {
     }
     break;
   }
-  case WallpiperProtocol::CtlRequest::VideoOff:
-    if (m_videoHandler) {
-      m_videoHandler(QString());
+  case WallpiperProtocol::CtlRequest::VideoOff: {
+    auto off = WallpiperProtocol::parseCtlRequestVideoOff(line);
+    if (!off) {
+      response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
+    } else if (m_videoHandler) {
+      m_videoHandler(off->all ? nullptr : &off->monitor, QString());
       response = WallpiperProtocol::CtlResponseOk{};
     }
     break;
+  }
   case WallpiperProtocol::CtlRequest::RenderNode:
     if (m_renderNodeProvider) {
       if (auto node = m_renderNodeProvider()) {

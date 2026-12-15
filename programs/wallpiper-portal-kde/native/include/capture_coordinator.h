@@ -28,6 +28,8 @@
 #include <QObject>
 #include <QUrl>
 
+#include <map>
+
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -74,8 +76,11 @@ private:
   std::optional<WallpiperProtocol::MonitorGeometry>
   geometryFromActiveItem() const;
   void handleDetach();
-  void handleNativeVideo(const QString &path);
-  void handleNativeVideoSettings(const WallpiperProtocol::VideoSettings &settings);
+  void handleNativeVideo(const WallpiperProtocol::VideoMonitor *monitor,
+                         const QString &path);
+  void handleNativeVideoSettings(
+      const WallpiperProtocol::VideoSettingsRequest &request);
+  void applyNativeVideos();
   void handleSetDebug(bool enabled);
 
   void handleBuf(quint32 slot, quint32 width, quint32 height, quint32 format,
@@ -102,8 +107,13 @@ private:
 
   std::unordered_map<quint32, PendingBuf> m_pendingBufs;
   std::unordered_set<uint32_t> m_loggedDroppedChannels;
-  QUrl m_nativeVideo;
-  WallpiperProtocol::VideoSettings m_videoSettings;
+  /* native video per Wallpaper Engine monitor index */
+  struct NativeVideo {
+    WallpiperProtocol::VideoMonitor monitor;
+    QUrl url;
+    WallpiperProtocol::VideoSettings settings;
+  };
+  std::map<int, NativeVideo> m_nativeVideos;
 
   CaptureSocket *m_captureSocket = nullptr;
   CtlListener *m_ctlListener = nullptr;

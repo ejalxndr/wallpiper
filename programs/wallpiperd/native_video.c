@@ -149,39 +149,6 @@ static bool is_video_file(const char *path) {
   return has_video_ext(path) && stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* Fallback when the selected wallpaper can't be determined: the video file
- * the renderer has open. With several open, the lexicographically first is
- * used so the choice is stable. */
-static bool pick_open_video(const open_files_t *files, char *out,
-                            size_t out_len) {
-  const char *best = NULL;
-  for (int i = 0; i < files->count; i++) {
-    if (is_video_file(files->paths[i]) &&
-        (!best || strcmp(files->paths[i], best) < 0)) {
-      best = files->paths[i];
-    }
-  }
-  if (!best || strlen(best) >= out_len) {
-    return false;
-  }
-  snprintf(out, out_len, "%s", best);
-  return true;
-}
-
-/*
- * The wallpaper Wallpaper Engine is showing, as reported by the dwmapi shim:
- * it records the project.json Wallpaper Engine opens whenever it loads a
- * wallpaper (see loader/coff/wallpaper_tracker.c). Open files alone aren't
- * enough: picking a wallpaper while Wallpaper Engine is paused leaves the
- * old video open, and scenes aren't kept open at all.
- */
-typedef struct {
-  bool known; /* a report has been seen */
-  struct timespec mtime;
-  char video[WP_PATH_MAX];   /* "" when the wallpaper isn't a video */
-  char project[WP_PATH_MAX]; /* its project.json */
-} report_t;
-
 /* "Z:\\home\\x\\y" or "Z:/home/x/y" -> "/home/x/y" */
 static bool windows_to_unix_path(const char *in, char *out, size_t out_len) {
   if (!in || (in[0] != 'Z' && in[0] != 'z') || in[1] != ':') {
@@ -212,9 +179,28 @@ static char *read_file(const char *path, size_t max) {
   return buf;
 }
 
-/* video file of a wallpaper, from its project.json; "" if not a video */
-static void project_video(const char *project_json, char *out, size_t out_len) {
+/* true if both paths are in the same directory */
+static bool same_dir(const char *a, const char *b) {
+  const char *sa = strrchr(a, '/');
+  const char *sb = strrchr(b, '/');
+  return sa && sb && sa - a == sb - b && strncmp(a, b, (size_t)(sa - a)) == 0;
+}
+
+/* video file of the wallpaper whose main file is `file`, from the
+ * project.json next to it; "" if it isn't a video wallpaper */
+static void wallpaper_video(const char *file, char *out, size_t out_len) {
   out[0] = '\0';
+  const char *slash = strrchr(file, '/');
+  if (!slash) {
+    return;
+  }
+  int dir_len = (int)(slash - file);
+  char project_json[WP_PATH_MAX];
+  int n = snprintf(project_json, sizeof(project_json), "%.*s/project.json",
+                   dir_len, file);
+  if (n <= 0 || (size_t)n >= sizeof(project_json)) {
+    return;
+  }
   char *text = read_file(project_json, 1u << 20);
   cJSON *root = text ? cJSON_Parse(text) : NULL;
   free(text);
@@ -222,54 +208,78 @@ static void project_video(const char *project_json, char *out, size_t out_len) {
     return;
   }
   const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
-  const cJSON *file = cJSON_GetObjectItemCaseSensitive(root, "file");
+  const cJSON *video = cJSON_GetObjectItemCaseSensitive(root, "file");
   if (cJSON_IsString(type) && strcasecmp(type->valuestring, "video") == 0 &&
-      cJSON_IsString(file) && file->valuestring[0] &&
-      !strstr(file->valuestring, "..")) {
-    const char *slash = strrchr(project_json, '/');
-    int dir_len = slash ? (int)(slash - project_json) : 0;
+      cJSON_IsString(video) && video->valuestring[0] &&
+      !strstr(video->valuestring, "..")) {
     char path[WP_PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%.*s/%s", dir_len, project_json,
-                     file->valuestring);
-    if (n > 0 && (size_t)n < sizeof(path) && is_video_file(path) &&
-        (size_t)n < out_len) {
+    n = snprintf(path, sizeof(path), "%.*s/%s", dir_len, file,
+                 video->valuestring);
+    if (n > 0 && (size_t)n < sizeof(path) && (size_t)n < out_len &&
+        is_video_file(path)) {
       memcpy(out, path, (size_t)n + 1);
     }
   }
   cJSON_Delete(root);
 }
 
-static void refresh_report(report_t *rep) {
+/*
+ * Which wallpaper Wallpaper Engine loaded last, as reported by the dwmapi
+ * shim (the project.json it opens on every load, see
+ * loader/coff/wallpaper_tracker.c). It tells which profile in config.json
+ * is active and when to re-read it. Open files alone aren't enough: picking
+ * a wallpaper while Wallpaper Engine is paused leaves the old video open,
+ * and scenes aren't kept open at all.
+ */
+typedef struct {
+  bool known;
+  struct timespec mtime;
+  char project[WP_PATH_MAX];
+} report_t;
+
+/* true if a new report arrived */
+static bool refresh_report(report_t *rep) {
   char path[1024];
   struct stat st;
   if (!wp_wallpaper_report_path(path, sizeof(path)) || stat(path, &st) != 0) {
-    return;
+    return false;
   }
   if (rep->known && st.st_mtim.tv_sec == rep->mtime.tv_sec &&
       st.st_mtim.tv_nsec == rep->mtime.tv_nsec) {
-    return;
+    return false;
   }
   char *text = read_file(path, WP_PATH_MAX);
   if (!text) {
-    return;
+    return false;
   }
   text[strcspn(text, "\r\n")] = '\0';
-  char project_json[WP_PATH_MAX];
-  if (windows_to_unix_path(text, project_json, sizeof(project_json))) {
-    project_video(project_json, rep->video, sizeof(rep->video));
-    snprintf(rep->project, sizeof(rep->project), "%s", project_json);
+  bool ok = windows_to_unix_path(text, rep->project, sizeof(rep->project));
+  free(text);
+  if (ok) {
     rep->known = true;
     rep->mtime = st.st_mtim;
   }
-  free(text);
+  return ok;
 }
 
 /*
- * Wallpaper Engine's settings for the playing video, from its config.json:
- * the active profile (the Steam account, or "steamuser") is the one whose
- * selected wallpaper is the reported one.
+ * What every monitor of the active profile should show, from config.json.
+ * Each profile (the Steam account, or "steamuser") selects a wallpaper per
+ * monitor ("MonitorN") and records the monitors' layout in "monitormap".
  */
+#define WP_MAX_MONITORS 8
 #define WP_DEFAULT_VIDEO_VOLUME 50
+
+typedef struct {
+  wp_ctl_video_monitor_t monitor;
+  char video[WP_PATH_MAX]; /* "" if this monitor's wallpaper isn't a video */
+  wp_ctl_video_settings_t settings;
+} monitor_state_t;
+
+typedef struct {
+  int count;
+  monitor_state_t monitors[WP_MAX_MONITORS];
+} desired_t;
 
 static void copy_rule(const cJSON *user, const char *key, char *out,
                       size_t out_len) {
@@ -282,75 +292,180 @@ static void copy_rule(const cJSON *user, const char *key, char *out,
   snprintf(out, out_len, "%s", rule);
 }
 
-/* true if both paths are in the same directory */
-static bool same_dir(const char *a, const char *b) {
-  const char *sa = strrchr(a, '/');
-  const char *sb = strrchr(b, '/');
-  return sa && sb && sa - a == sb - b && strncmp(a, b, (size_t)(sa - a)) == 0;
+/* "Monitor3" -> 3 */
+static int monitor_index(const char *key) {
+  if (!key || strncmp(key, "Monitor", 7) != 0 || !key[7]) {
+    return -1;
+  }
+  char *end = NULL;
+  long index = strtol(key + 7, &end, 10);
+  return (*end || index < 0 || index >= 64) ? -1 : (int)index;
 }
 
-static void read_video_settings(const char *project_json,
-                                wp_ctl_video_settings_t *out) {
-  out->volume = 0;
-  snprintf(out->fullscreen, sizeof(out->fullscreen), "run");
-  snprintf(out->maximized, sizeof(out->maximized), "run");
-  snprintf(out->focus, sizeof(out->focus), "run");
+/* grid cell of a monitor, from the profile's monitormap */
+static void monitor_cell(const cJSON *user, wp_ctl_video_monitor_t *monitor) {
+  monitor->col = monitor->index;
+  monitor->row = 0;
+  const cJSON *map = cJSON_GetObjectItemCaseSensitive(user, "monitormap");
+  for (const cJSON *entry = map ? map->child : NULL; entry;
+       entry = entry->next) {
+    const cJSON *location = cJSON_GetObjectItemCaseSensitive(entry, "location");
+    const cJSON *absx = cJSON_GetObjectItemCaseSensitive(entry, "absx");
+    const cJSON *absy = cJSON_GetObjectItemCaseSensitive(entry, "absy");
+    if (cJSON_IsNumber(location) && location->valueint == monitor->index &&
+        cJSON_IsNumber(absx) && cJSON_IsNumber(absy) && absx->valueint >= 0 &&
+        absx->valueint < 64 && absy->valueint >= 0 && absy->valueint < 64) {
+      monitor->col = absx->valueint;
+      monitor->row = absy->valueint;
+      return;
+    }
+  }
+}
 
+static void profile_monitors(const cJSON *profile, desired_t *out) {
+  const cJSON *general = cJSON_GetObjectItemCaseSensitive(profile, "general");
+  const cJSON *user = cJSON_GetObjectItemCaseSensitive(general, "user");
+  const cJSON *selected = cJSON_GetObjectItemCaseSensitive(
+      cJSON_GetObjectItemCaseSensitive(general, "wallpaperconfig"),
+      "selectedwallpapers");
+  const cJSON *wproperties =
+      cJSON_GetObjectItemCaseSensitive(profile, "wproperties");
+  bool audio =
+      cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(user, "videoaudiooutput"));
+
+  out->count = 0;
+  for (const cJSON *entry = selected ? selected->child : NULL;
+       entry && out->count < WP_MAX_MONITORS; entry = entry->next) {
+    int index = monitor_index(entry->string);
+    const cJSON *file = cJSON_GetObjectItemCaseSensitive(entry, "file");
+    char file_path[WP_PATH_MAX];
+    if (index < 0 || !cJSON_IsString(file) ||
+        !windows_to_unix_path(file->valuestring, file_path,
+                              sizeof(file_path))) {
+      continue;
+    }
+    monitor_state_t *m = &out->monitors[out->count++];
+    memset(m, 0, sizeof(*m));
+    m->monitor.index = index;
+    monitor_cell(user, &m->monitor);
+    wallpaper_video(file_path, m->video, sizeof(m->video));
+
+    copy_rule(user, "playbackfullscreen", m->settings.fullscreen,
+              sizeof(m->settings.fullscreen));
+    copy_rule(user, "playbackmaximized", m->settings.maximized,
+              sizeof(m->settings.maximized));
+    copy_rule(user, "playbackfocus", m->settings.focus,
+              sizeof(m->settings.focus));
+    /* audio only plays when "video audio output" is enabled; the volume is a
+     * per-wallpaper, per-monitor property */
+    m->settings.volume = 0;
+    if (audio) {
+      const cJSON *value = cJSON_GetObjectItemCaseSensitive(
+          cJSON_GetObjectItemCaseSensitive(
+              cJSON_GetObjectItemCaseSensitive(wproperties, file->valuestring),
+              entry->string),
+          "volume");
+      m->settings.volume = cJSON_IsNumber(value) && value->valuedouble >= 0 &&
+                                   value->valuedouble <= 100
+                               ? (int)(value->valuedouble + 0.5)
+                               : WP_DEFAULT_VIDEO_VOLUME;
+    }
+  }
+}
+
+/* does any monitor of this profile select a file in `dir_of`'s directory,
+ * or (when `open` is given) a video Wallpaper Engine has open */
+static bool profile_matches(const cJSON *profile, const char *dir_of,
+                            const open_files_t *open) {
+  const cJSON *selected = cJSON_GetObjectItemCaseSensitive(
+      cJSON_GetObjectItemCaseSensitive(
+          cJSON_GetObjectItemCaseSensitive(profile, "general"),
+          "wallpaperconfig"),
+      "selectedwallpapers");
+  for (const cJSON *entry = selected ? selected->child : NULL; entry;
+       entry = entry->next) {
+    const cJSON *file = cJSON_GetObjectItemCaseSensitive(entry, "file");
+    char file_path[WP_PATH_MAX];
+    if (!cJSON_IsString(file) ||
+        !windows_to_unix_path(file->valuestring, file_path,
+                              sizeof(file_path))) {
+      continue;
+    }
+    if (dir_of && same_dir(file_path, dir_of)) {
+      return true;
+    }
+    if (open) {
+      char video[WP_PATH_MAX];
+      wallpaper_video(file_path, video, sizeof(video));
+      for (int i = 0; video[0] && i < open->count; i++) {
+        if (strcmp(open->paths[i], video) == 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/* Fills `out` for the active profile. Returns false if config.json doesn't
+ * reflect the reported wallpaper yet (it's written with a delay). */
+static bool compute_desired(const report_t *report, const open_files_t *open,
+                            desired_t *out) {
+  out->count = 0;
   char path[1024];
   char err[256];
   if (!wp_we_config_path(path, sizeof(path), err, sizeof(err))) {
-    return;
+    return true;
   }
   char *text = read_file(path, 16u << 20);
   cJSON *root = text ? cJSON_Parse(text) : NULL;
   free(text);
   if (!root) {
-    return;
+    return false; /* mid-write */
   }
 
-  for (const cJSON *profile = root->child; profile; profile = profile->next) {
-    const cJSON *general = cJSON_GetObjectItemCaseSensitive(profile, "general");
-    const cJSON *selected = cJSON_GetObjectItemCaseSensitive(
-        cJSON_GetObjectItemCaseSensitive(general, "wallpaperconfig"),
-        "selectedwallpapers");
-    const cJSON *monitor = selected ? selected->child : NULL;
-    const cJSON *file = cJSON_GetObjectItemCaseSensitive(monitor, "file");
-    char file_path[WP_PATH_MAX];
-    if (!cJSON_IsString(file) ||
-        !windows_to_unix_path(file->valuestring, file_path,
-                              sizeof(file_path)) ||
-        !same_dir(file_path, project_json)) {
-      continue;
+  const cJSON *active = NULL;
+  for (const cJSON *profile = root->child; profile && !active;
+       profile = profile->next) {
+    if (cJSON_IsObject(profile) &&
+        profile_matches(profile, report->known ? report->project : NULL,
+                        report->known ? NULL : open)) {
+      active = profile;
     }
-
-    const cJSON *user = cJSON_GetObjectItemCaseSensitive(general, "user");
-    copy_rule(user, "playbackfullscreen", out->fullscreen,
-              sizeof(out->fullscreen));
-    copy_rule(user, "playbackmaximized", out->maximized,
-              sizeof(out->maximized));
-    copy_rule(user, "playbackfocus", out->focus, sizeof(out->focus));
-
-    /* audio only plays when "video audio output" is enabled */
-    const cJSON *audio =
-        cJSON_GetObjectItemCaseSensitive(user, "videoaudiooutput");
-    if (!cJSON_IsTrue(audio)) {
-      break;
-    }
-    /* per-wallpaper volume: wproperties[<file>][<monitor>]["volume"] */
-    int volume = WP_DEFAULT_VIDEO_VOLUME;
-    const cJSON *props = cJSON_GetObjectItemCaseSensitive(
-        cJSON_GetObjectItemCaseSensitive(profile, "wproperties"),
-        file->valuestring);
-    const cJSON *value = cJSON_GetObjectItemCaseSensitive(
-        cJSON_GetObjectItemCaseSensitive(props, monitor->string), "volume");
-    if (cJSON_IsNumber(value) && value->valuedouble >= 0 &&
-        value->valuedouble <= 100) {
-      volume = (int)(value->valuedouble + 0.5);
-    }
-    out->volume = volume;
-    break;
+  }
+  bool settled = active || !report->known;
+  if (active) {
+    profile_monitors(active, out);
   }
   cJSON_Delete(root);
+  return settled;
+}
+
+static bool any_video(const desired_t *d) {
+  for (int i = 0; i < d->count; i++) {
+    if (d->monitors[i].video[0]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool all_video(const desired_t *d) {
+  for (int i = 0; i < d->count; i++) {
+    if (!d->monitors[i].video[0]) {
+      return false;
+    }
+  }
+  return d->count > 0;
+}
+
+static const monitor_state_t *find_monitor(const desired_t *d, int index) {
+  for (int i = 0; i < d->count; i++) {
+    if (d->monitors[i].monitor.index == index) {
+      return &d->monitors[i];
+    }
+  }
+  return NULL;
 }
 
 /* Runs `wallpiperctl <command>` (pause/play), which forwards it to Wallpaper
@@ -396,22 +511,75 @@ static void we_control(const char *command) {
   kill(pid, SIGKILL);
 }
 
-/* returns false if the portal doesn't support native video at all */
-static bool portal_video(const char *portal, const char *path, bool *ok) {
+/* false if the portal rejected the request as unrecognized (no native
+ * video support); transient failures return true */
+static bool portal_accepted(bool sent, const wp_ctl_response_t *resp,
+                            bool *ok) {
+  *ok = sent && resp->tag == WP_CTL_RESPONSE_OK;
+  if (sent && resp->tag == WP_CTL_RESPONSE_ERR) {
+    printf("native video: portal declined (%s)\n", resp->err);
+    return strstr(resp->err, "unrecognized") == NULL;
+  }
+  return true;
+}
+
+/* brings the portal from `current` to `desired`; false if the portal
+ * doesn't support native video */
+static bool apply(const char *portal, const desired_t *current,
+                  const desired_t *desired, desired_t *applied) {
   wp_ctl_response_t resp;
-  *ok = false;
-  if (!wp_send_ctl_video_request(portal, path, &resp)) {
-    return true; /* transient: portal unreachable, retry next change */
+  bool ok;
+  *applied = *current;
+
+  /* monitors that stopped showing a video */
+  for (int i = 0; i < current->count; i++) {
+    const monitor_state_t *was = &current->monitors[i];
+    const monitor_state_t *now = find_monitor(desired, was->monitor.index);
+    if (!was->video[0] ||
+        (now && now->video[0] &&
+         memcmp(&now->monitor, &was->monitor, sizeof(was->monitor)) == 0)) {
+      continue;
+    }
+    printf("native video: monitor %d off\n", was->monitor.index);
+    bool sent = wp_send_ctl_video_off(portal, &was->monitor, &resp);
+    if (!portal_accepted(sent, &resp, &ok)) {
+      return false;
+    }
   }
-  if (resp.tag == WP_CTL_RESPONSE_OK) {
-    *ok = true;
-    return true;
+
+  for (int i = 0; i < desired->count; i++) {
+    const monitor_state_t *now = &desired->monitors[i];
+    const monitor_state_t *was = find_monitor(current, now->monitor.index);
+    if (!now->video[0]) {
+      continue;
+    }
+    bool same_monitor =
+        was && memcmp(&now->monitor, &was->monitor, sizeof(now->monitor)) == 0;
+    if (!same_monitor || strcmp(now->video, was->video) != 0) {
+      printf("native video: monitor %d (cell %d,%d) playing %s\n",
+             now->monitor.index, now->monitor.col, now->monitor.row,
+             now->video);
+      bool sent =
+          wp_send_ctl_video_play(portal, &now->monitor, now->video, &resp);
+      if (!portal_accepted(sent, &resp, &ok)) {
+        return false;
+      }
+      was = NULL; /* settings must follow a new video */
+    }
+    if (!was ||
+        memcmp(&now->settings, &was->settings, sizeof(now->settings)) != 0) {
+      bool sent = wp_send_ctl_video_settings(portal, &now->monitor,
+                                             &now->settings, &resp);
+      if (!portal_accepted(sent, &resp, &ok)) {
+        return false;
+      }
+      printf("native video: monitor %d volume %d, fullscreen=%s maximized=%s "
+             "focus=%s\n",
+             now->monitor.index, now->settings.volume, now->settings.fullscreen,
+             now->settings.maximized, now->settings.focus);
+    }
   }
-  if (resp.tag == WP_CTL_RESPONSE_ERR) {
-    printf("native video: portal declined (%s)\n", resp.err);
-    /* "unrecognized command": an older or non-KDE portal */
-    return strstr(resp.err, "unrecognized") == NULL;
-  }
+  *applied = *desired;
   return true;
 }
 
@@ -424,17 +592,23 @@ static void *watch_main(void *arg) {
   pthread_mutex_unlock(&g_mutex);
 
   /* reset leftovers from a previous daemon that died without cleanup */
+  wp_ctl_response_t resp;
   bool ok;
-  if (!portal_video(portal, NULL, &ok)) {
+  bool sent = wp_send_ctl_video_off(portal, NULL, &resp);
+  if (!portal_accepted(sent, &resp, &ok)) {
     printf("native video: not supported by the %s portal, disabled\n", portal);
     return NULL;
   }
 
-  char current[WP_PATH_MAX] = "";
-  bool we_paused = false;
+  static desired_t current, desired;
   static report_t report;
-  bool send_settings = false;
+  static open_files_t files;
   struct timespec config_mtime = {0};
+  bool pending = true; /* re-evaluate on the next poll */
+  unsigned long open_videos_sig = 0;
+  int pending_polls = 0;
+  bool we_paused = false;
+
   long ticks_per_sec = sysconf(_SC_CLK_TCK);
   long long cpu_history[WP_NATIVE_VIDEO_CPU_WINDOW_POLLS + 1];
   int cpu_samples = 0;
@@ -447,131 +621,123 @@ static void *watch_main(void *arg) {
 
     wp_pid_list_t renderers;
     wp_find_renderer_pids(&renderers);
-    char video[WP_PATH_MAX] = "";
-    if (renderers.count > 0) {
-      refresh_report(&report);
-      if (report.known) {
-        snprintf(video, sizeof(video), "%s", report.video);
-      } else {
-        /* older shim without the wallpaper report */
-        static open_files_t files;
-        collect_open_files(renderers.pids[0], &files);
-        pick_open_video(&files, video, sizeof(video));
-      }
+    if (renderers.count == 0) {
+      continue;
     }
-    /* Wallpaper Engine rewrites config.json when its settings change */
+
+    if (refresh_report(&report)) {
+      pending = true;
+      pending_polls = 0;
+    }
     char config_path[1024];
     char config_err[256];
     struct stat config_st;
-    if (current[0] &&
-        wp_we_config_path(config_path, sizeof(config_path), config_err,
+    if (wp_we_config_path(config_path, sizeof(config_path), config_err,
                           sizeof(config_err)) &&
         stat(config_path, &config_st) == 0 &&
         (config_st.st_mtim.tv_sec != config_mtime.tv_sec ||
          config_st.st_mtim.tv_nsec != config_mtime.tv_nsec)) {
       config_mtime = config_st.st_mtim;
-      send_settings = true;
+      pending = true;
     }
-    if (send_settings && current[0] && report.known && report.video[0]) {
-      wp_ctl_video_settings_t settings;
-      read_video_settings(report.project, &settings);
-      wp_ctl_response_t resp;
-      if (wp_send_ctl_video_settings(portal, &settings, &resp) &&
-          resp.tag == WP_CTL_RESPONSE_OK) {
-        printf("native video: volume %d, fullscreen=%s maximized=%s "
-               "focus=%s\n",
-               settings.volume, settings.fullscreen, settings.maximized,
-               settings.focus);
-      }
-      send_settings = false;
-    }
-
-    if (strcmp(video, current) == 0) {
-      if (!we_paused || renderers.count == 0) {
-        continue;
-      }
-      /* keep Wallpaper Engine paused while we play its video */
-      int pid = renderers.pids[0];
-      long long ticks = cpu_ticks(pid);
-      if (ticks < 0) {
-        continue;
-      }
-      if (pid != cpu_pid) {
-        cpu_pid = pid;
-        cpu_samples = 0;
-      }
-      if (cpu_samples == WP_NATIVE_VIDEO_CPU_WINDOW_POLLS + 1) {
-        memmove(cpu_history, cpu_history + 1,
-                WP_NATIVE_VIDEO_CPU_WINDOW_POLLS * sizeof(cpu_history[0]));
-        cpu_samples--;
-      }
-      cpu_history[cpu_samples++] = ticks;
-      if (cpu_samples == WP_NATIVE_VIDEO_CPU_WINDOW_POLLS + 1) {
-        long long used = cpu_history[cpu_samples - 1] - cpu_history[0];
-        long long window_ticks = (long long)ticks_per_sec *
-                                 WP_NATIVE_VIDEO_CPU_WINDOW_POLLS *
-                                 WP_NATIVE_VIDEO_POLL_MS / 1000;
-        polls_since_pause++;
-        bool busy =
-            used * 100 > window_ticks * WP_NATIVE_VIDEO_RESUMED_CPU_PERCENT;
-        if (!busy) {
-          /* paused; a later self-resume gets a fresh set of attempts */
-          repause_attempts = 0;
-        } else if (repause_attempts < WP_NATIVE_VIDEO_REPAUSE_MAX &&
-                   polls_since_pause >= WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS) {
-          printf("native video: wallpaper engine is busy, pausing again\n");
-          we_control("pause");
-          repause_attempts++;
-          polls_since_pause = 0;
-          cpu_samples = 0;
-          if (repause_attempts == WP_NATIVE_VIDEO_REPAUSE_MAX) {
-            printf("native video: wallpaper engine won't pause for this "
-                   "video; leaving it running\n");
-          }
+    if (!report.known) {
+      /* before the first report (or with an older shim), find the active
+       * profile by the video Wallpaper Engine has open; re-evaluate when
+       * the set of open videos changes */
+      collect_open_files(renderers.pids[0], &files);
+      unsigned long sig = 5381;
+      for (int i = 0; i < files.count; i++) {
+        if (!has_video_ext(files.paths[i])) {
+          continue;
+        }
+        for (const char *c = files.paths[i]; *c; c++) {
+          sig = sig * 33 + (unsigned char)*c;
         }
       }
+      if (sig != open_videos_sig) {
+        open_videos_sig = sig;
+        pending = true;
+      }
+    }
+
+    if (pending) {
+      /* config.json is written a little after a wallpaper loads; keep
+       * re-reading it until it reflects the reported one */
+      bool settled = compute_desired(&report, &files, &desired);
+      if (settled || ++pending_polls > 60) {
+        pending = false;
+        pending_polls = 0;
+        if (!apply(portal, &current, &desired, &current)) {
+          printf("native video: not supported by the %s portal, disabled\n",
+                 portal);
+          if (we_paused) {
+            we_control("play");
+          }
+          return NULL;
+        }
+        pthread_mutex_lock(&g_mutex);
+        g_portal_playing = any_video(&current);
+        pthread_mutex_unlock(&g_mutex);
+
+        /* Wallpaper Engine is only paused while every monitor shows a video
+         * (played natively); otherwise it still has wallpapers to render */
+        bool want_paused = all_video(&current);
+        if (want_paused != we_paused) {
+          we_control(want_paused ? "pause" : "play");
+          we_paused = want_paused;
+          cpu_samples = 0;
+          repause_attempts = 0;
+          /* the pause sent on a switch often lands while Wallpaper Engine is
+           * still loading the video and gets lost; allow the first retry as
+           * soon as the CPU window has filled */
+          polls_since_pause = WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS;
+        }
+      }
+    }
+
+    if (!we_paused) {
       continue;
     }
-    cpu_samples = 0;
-    repause_attempts = 0;
-    /* the pause sent on a switch often lands while Wallpaper Engine is still
-     * loading the video and gets lost; allow the first retry as soon as the
-     * CPU window has filled */
-    polls_since_pause = WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS;
-
-    if (video[0]) {
-      printf("native video: playing %s\n", video);
-      send_settings = true;
-      if (!portal_video(portal, video, &ok)) {
-        printf("native video: not supported by the %s portal, disabled\n",
-               portal);
-        if (we_paused) {
-          we_control("play");
-        }
-        return NULL;
-      }
-      if (!ok) {
-        continue; /* retry on the next poll */
-      }
-      pthread_mutex_lock(&g_mutex);
-      g_portal_playing = true;
-      pthread_mutex_unlock(&g_mutex);
-      /* Wallpaper Engine keeps the file open while paused, so this doesn't
-       * flip the detection; pause again on every switch in case it resumed */
-      we_control("pause");
-      we_paused = true;
-    } else {
-      printf("native video: off\n");
-      portal_video(portal, NULL, &ok);
-      pthread_mutex_lock(&g_mutex);
-      g_portal_playing = false;
-      pthread_mutex_unlock(&g_mutex);
-      if (we_paused && renderers.count > 0) {
-        we_control("play");
-      }
-      we_paused = false;
+    /* keep Wallpaper Engine paused while we play its videos */
+    int pid = renderers.pids[0];
+    long long ticks = cpu_ticks(pid);
+    if (ticks < 0) {
+      continue;
     }
-    snprintf(current, sizeof(current), "%s", video);
+    if (pid != cpu_pid) {
+      cpu_pid = pid;
+      cpu_samples = 0;
+    }
+    if (cpu_samples == WP_NATIVE_VIDEO_CPU_WINDOW_POLLS + 1) {
+      memmove(cpu_history, cpu_history + 1,
+              WP_NATIVE_VIDEO_CPU_WINDOW_POLLS * sizeof(cpu_history[0]));
+      cpu_samples--;
+    }
+    cpu_history[cpu_samples++] = ticks;
+    if (cpu_samples < WP_NATIVE_VIDEO_CPU_WINDOW_POLLS + 1) {
+      continue;
+    }
+    long long used = cpu_history[cpu_samples - 1] - cpu_history[0];
+    long long window_ticks = (long long)ticks_per_sec *
+                             WP_NATIVE_VIDEO_CPU_WINDOW_POLLS *
+                             WP_NATIVE_VIDEO_POLL_MS / 1000;
+    polls_since_pause++;
+    bool busy = used * 100 > window_ticks * WP_NATIVE_VIDEO_RESUMED_CPU_PERCENT;
+    if (!busy) {
+      /* paused; a later self-resume gets a fresh set of attempts */
+      repause_attempts = 0;
+    } else if (repause_attempts < WP_NATIVE_VIDEO_REPAUSE_MAX &&
+               polls_since_pause >= WP_NATIVE_VIDEO_REPAUSE_GAP_POLLS) {
+      printf("native video: wallpaper engine is busy, pausing again\n");
+      we_control("pause");
+      repause_attempts++;
+      polls_since_pause = 0;
+      cpu_samples = 0;
+      if (repause_attempts == WP_NATIVE_VIDEO_REPAUSE_MAX) {
+        printf("native video: wallpaper engine won't pause; leaving it "
+               "running\n");
+      }
+    }
   }
   return NULL;
 }
@@ -604,7 +770,7 @@ void wp_native_video_stop(void) {
   pthread_mutex_unlock(&g_mutex);
 
   if (playing) {
-    bool ok;
-    portal_video(portal, NULL, &ok);
+    wp_ctl_response_t resp;
+    wp_send_ctl_video_off(portal, NULL, &resp);
   }
 }
