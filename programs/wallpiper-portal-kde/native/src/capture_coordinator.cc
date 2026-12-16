@@ -29,6 +29,7 @@
 #include "x11_output_lookup.h"
 
 #include <QCursor>
+#include <QDateTime>
 #include <QDebug>
 #include <QGuiApplication>
 #include <QScreen>
@@ -105,6 +106,8 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
   connect(m_captureSocket, &CaptureSocket::frameReceived, this,
           [this](quint32 slot, int syncFd) {
             uint32_t channel = slot / kCaptureSlotCount;
+            m_channelLastFrameMs[channel] =
+                QDateTime::currentMSecsSinceEpoch();
             if (WallpaperCaptureItem *item = channelItem(channel)) {
               item->stageFrame(slot, syncFd);
             } else {
@@ -376,6 +379,16 @@ void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
                                    qint32 geomX, qint32 geomY, int fd,
                                    int syncFd) {
   uint32_t channel = slot / kCaptureSlotCount;
+  if (fd >= 0) {
+    auto known = m_knownBufs.find(slot);
+    if (known != m_knownBufs.end()) {
+      ::close(known->second.fd);
+    }
+    m_knownBufs[slot] = PendingBuf{width,       height, format,  stride,
+                                   modifier,    hasGeometry, geomX, geomY,
+                                   ::dup(fd), -1};
+  }
+  m_channelLastFrameMs[channel] = QDateTime::currentMSecsSinceEpoch();
   WallpaperCaptureItem *item =
       claimItem(channel, width, height, hasGeometry, geomX, geomY);
   if (item) {
@@ -414,6 +427,60 @@ void CaptureCoordinator::retryPendingBufs() {
                    pending.syncFd);
     it = m_pendingBufs.erase(it);
   }
+  restoreChannelsFromKnownBufs();
+}
+
+void CaptureCoordinator::restoreChannelsFromKnownBufs() {
+  constexpr qint64 kLiveChannelMs = 2000;
+  qint64 now = QDateTime::currentMSecsSinceEpoch();
+  std::unordered_set<uint32_t> tried;
+  for (const auto &[slot, known] : m_knownBufs) {
+    uint32_t channel = slot / kCaptureSlotCount;
+    if (channelItem(channel) || !tried.insert(channel).second) {
+      continue;
+    }
+    auto lastFrame = m_channelLastFrameMs.find(channel);
+    if (lastFrame == m_channelLastFrameMs.end() ||
+        now - lastFrame->second > kLiveChannelMs) {
+      continue;
+    }
+    bool pending = false;
+    for (const auto &[pendingSlot, unused] : m_pendingBufs) {
+      pending = pending || pendingSlot / kCaptureSlotCount == channel;
+    }
+    if (pending) {
+      continue;
+    }
+    WallpaperCaptureItem *item =
+        claimItem(channel, known.width, known.height, known.hasGeometry,
+                  known.geomX, known.geomY);
+    if (!item) {
+      continue;
+    }
+    qInfo() << "[coordinator] channel" << channel
+            << "rebound from its known buffers";
+    for (const auto &[otherSlot, buf] : m_knownBufs) {
+      if (otherSlot / kCaptureSlotCount != channel) {
+        continue;
+      }
+      int fd = ::dup(buf.fd);
+      if (fd >= 0) {
+        item->stageBuf(otherSlot, buf.width, buf.height, buf.format,
+                       buf.stride, buf.modifier, fd, -1);
+      }
+    }
+    m_loggedDroppedChannels.erase(channel);
+  }
+}
+
+void CaptureCoordinator::forgetKnownBufs() {
+  for (auto &[slot, known] : m_knownBufs) {
+    if (known.fd >= 0) {
+      ::close(known.fd);
+    }
+  }
+  m_knownBufs.clear();
+  m_channelLastFrameMs.clear();
 }
 
 void CaptureCoordinator::ensureSocketsBound() {
@@ -440,6 +507,8 @@ void CaptureCoordinator::teardownSockets() {
   }
   m_pendingBufs.clear();
   m_loggedDroppedChannels.clear();
+  /* the capture layer announces its buffers again on the next socket */
+  forgetKnownBufs();
 }
 
 std::optional<WallpiperProtocol::MonitorGeometry>
@@ -454,6 +523,7 @@ void CaptureCoordinator::handleDetach() {
   for (auto *item : m_items) {
     item->requestDetach();
   }
+  forgetKnownBufs();
   qInfo() << "[ctl] detached, released all buffers";
 }
 

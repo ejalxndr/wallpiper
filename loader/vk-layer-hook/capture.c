@@ -358,6 +358,7 @@ static bool create_capture_slot(wp_device_data_t *dd, VkFormat format,
   out->ready_semaphore = ready_semaphore;
   out->ownership = WP_SLOT_NEVER_WRITTEN;
   out->buf_sent = false;
+  out->buf_generation = 0;
   out->stride = stride;
   out->modifier = modifier;
   return true;
@@ -818,7 +819,11 @@ void wp_capture_and_notify(wp_device_data_t *dd, VkQueue queue,
 
   slot->ownership = WP_SLOT_RELEASED_TO_FOREIGN;
   slot->fence_pending = true;
-  bool need_buf_msg = !slot->buf_sent;
+  /* also after the portal restarted (or recreated its socket): it no longer
+   * knows the buffers, and the swapchain won't announce them again */
+  bool need_buf_msg =
+      !slot->buf_sent ||
+      slot->buf_generation != wp_capture_link_generation(dd->capture_link);
   uint32_t stride = slot->stride;
   uint64_t modifier = slot->modifier;
   VkDeviceMemory memory = slot->memory;
@@ -871,6 +876,8 @@ void wp_capture_and_notify(wp_device_data_t *dd, VkQueue queue,
       wp_swapchain_state_t *state2 = find_swapchain_locked(dd, swapchain);
       if (state2 && state2->slots[slot_idx].in_use) {
         state2->slots[slot_idx].buf_sent = true;
+        state2->slots[slot_idx].buf_generation =
+            wp_capture_link_generation(dd->capture_link);
       }
       pthread_mutex_unlock(&dd->swapchains_mutex);
     }

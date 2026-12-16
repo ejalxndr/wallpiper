@@ -56,6 +56,10 @@ typedef struct wp_capture_link wp_capture_link_t;
 
 wp_capture_link_t *wp_capture_link_create(void);
 void wp_capture_link_destroy(wp_capture_link_t *link);
+/* Changes whenever the link connects to the portal's socket anew (e.g. the
+ * portal restarted or recreated it). Buffers announced on an earlier
+ * connection must be announced again. */
+uint64_t wp_capture_link_generation(const wp_capture_link_t *link);
 
 bool wp_capture_link_send_buf(wp_capture_link_t *link, uint32_t slot,
                               uint32_t width, uint32_t height,

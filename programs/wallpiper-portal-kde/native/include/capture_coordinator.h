@@ -79,6 +79,8 @@ private:
                 quint32 stride, quint64 modifier, bool hasGeometry,
                 qint32 geomX, qint32 geomY, int fd, int syncFd);
   void retryPendingBufs();
+  void restoreChannelsFromKnownBufs();
+  void forgetKnownBufs();
 
   struct PendingBuf {
     quint32 width = 0;
@@ -99,6 +101,15 @@ private:
 
   std::unordered_map<quint32, PendingBuf> m_pendingBufs;
   std::unordered_set<uint32_t> m_loggedDroppedChannels;
+
+  /* A copy of every slot's last announced buffer (fd duplicated, no sync fd).
+   * Buffers are announced once per swapchain, so when Plasma recreates a
+   * wallpaper item (e.g. its screen dropped out across suspend) the channel
+   * is bound to the new item from these. */
+  std::unordered_map<quint32, PendingBuf> m_knownBufs;
+  /* when each channel last delivered a frame; only live channels are
+   * restored */
+  std::unordered_map<uint32_t, qint64> m_channelLastFrameMs;
 
   CaptureSocket *m_captureSocket = nullptr;
   CtlListener *m_ctlListener = nullptr;
