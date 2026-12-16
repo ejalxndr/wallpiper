@@ -185,6 +185,7 @@ WallpaperCaptureItem::WallpaperCaptureItem(QQuickItem *parent)
 WallpaperCaptureItem::~WallpaperCaptureItem() {
   CaptureCoordinator::instance()->unregisterItem(this);
   replacePendingSource(std::nullopt);
+  dropPendingImports();
   destroyAllSlots();
   if (auto *ctx = QOpenGLContext::currentContext()) {
     auto *gl = ctx->extraFunctions();
@@ -305,6 +306,9 @@ void WallpaperCaptureItem::stageFrame(quint32 slot, int syncFd) {
 
 void WallpaperCaptureItem::stageShm(quint32 width, quint32 height,
                                     quint32 stride, int fd) {
+  if (m_pendingShm) {
+    ::close(m_pendingShm->fd);
+  }
   m_pendingShm = PendingShm{width, height, stride, fd};
   replacePendingSource(PendingSource{true, 0, -1});
   recordCapture();
@@ -427,6 +431,19 @@ bool WallpaperCaptureItem::reimportSlot(quint32 slot) {
   return true;
 }
 
+void WallpaperCaptureItem::dropPendingImports() {
+  for (const auto &pending : m_pendingBufs) {
+    if (pending.fd >= 0) {
+      ::close(pending.fd);
+    }
+  }
+  m_pendingBufs.clear();
+  if (m_pendingShm) {
+    ::close(m_pendingShm->fd);
+    m_pendingShm.reset();
+  }
+}
+
 void WallpaperCaptureItem::destroyAllSlots() {
   auto *ctx = QOpenGLContext::currentContext();
   for (auto &[slot, tex] : m_slotTextures) {
@@ -501,8 +518,7 @@ QSGNode *WallpaperCaptureItem::updatePaintNode(QSGNode *oldNode,
     m_currentSlot.reset();
     m_currentIsShm = false;
     replacePendingSource(std::nullopt);
-    m_pendingBufs.clear();
-    m_pendingShm.reset();
+    dropPendingImports();
     m_pendingDetach = false;
     delete node;
     return nullptr;
