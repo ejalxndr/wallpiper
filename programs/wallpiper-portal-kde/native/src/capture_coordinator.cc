@@ -316,26 +316,19 @@ WallpaperCaptureItem *CaptureCoordinator::claimItemForSize(uint32_t channel,
   return nullptr;
 }
 
-WallpaperCaptureItem *
-CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
+WallpaperCaptureItem *CaptureCoordinator::itemAtPosition(qint32 x,
+                                                         qint32 y) const {
   if (auto name = x11OutputForPosition(x, y)) {
-    if (WallpaperCaptureItem *item = claimItemByOutputName(channel, *name)) {
-      return item;
+    for (auto *item : m_items) {
+      QScreen *screen = item->window() ? item->window()->screen() : nullptr;
+      if (screen && screen->name() == *name) {
+        return item;
+      }
     }
   }
 
   double globalScale = xwaylandGlobalScale();
   for (auto *item : m_items) {
-    bool alreadyClaimed = false;
-    for (const auto &[boundChannel, boundItem] : m_channelItems) {
-      if (boundItem == item) {
-        alreadyClaimed = true;
-        break;
-      }
-    }
-    if (alreadyClaimed) {
-      continue;
-    }
     std::optional<WallpiperProtocol::MonitorGeometry> geometry =
         item->currentGeometry();
     if (!geometry) {
@@ -344,30 +337,49 @@ CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
     WallpiperProtocol::MonitorGeometry predicted =
         predictedXWaylandRect(*geometry, globalScale);
     if (nearlyEqual(predicted.x, x) && nearlyEqual(predicted.y, y)) {
-      m_channelItems[channel] = item;
-      QScreen *screen = item->window() ? item->window()->screen() : nullptr;
-      qInfo() << "[coordinator] channel" << channel << "bound to screen"
-              << (screen ? screen->name() : QStringLiteral("<unknown>"))
-              << "at position" << x << "," << y << "(predicted" << predicted.x
-              << "," << predicted.y << "at XWayland scale" << globalScale
-              << ")";
       return item;
     }
   }
   return nullptr;
 }
 
+/*
+ * The newest stream at a position owns that screen. Channels are recycled
+ * between renderers, and nothing tells us when a stream ends, so both this
+ * channel's old screen and the screen's old channel may be stale.
+ */
+WallpaperCaptureItem *
+CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
+  WallpaperCaptureItem *item = itemAtPosition(x, y);
+  if (!item || channelItem(channel) == item) {
+    return item;
+  }
+
+  std::erase_if(m_channelItems, [channel, item](const auto &binding) {
+    return binding.first == channel || binding.second == item;
+  });
+  m_channelItems[channel] = item;
+
+  QScreen *screen = item->window() ? item->window()->screen() : nullptr;
+  qInfo() << "[coordinator] channel" << channel << "bound to screen"
+          << (screen ? screen->name() : QStringLiteral("<unknown>"))
+          << "at position" << x << "," << y;
+  return item;
+}
+
 WallpaperCaptureItem *
 CaptureCoordinator::claimItem(uint32_t channel, quint32 width, quint32 height,
                               bool hasGeometry, qint32 geomX, qint32 geomY) {
-  WallpaperCaptureItem *item = channelItem(channel);
-  if (!item && hasGeometry) {
-    item = claimItemForPosition(channel, geomX, geomY);
+  if (hasGeometry) {
+    if (WallpaperCaptureItem *item =
+            claimItemForPosition(channel, geomX, geomY)) {
+      return item;
+    }
   }
-  if (!item) {
-    item = claimItemForSize(channel, width, height);
+  if (WallpaperCaptureItem *item = channelItem(channel)) {
+    return item;
   }
-  return item;
+  return claimItemForSize(channel, width, height);
 }
 
 void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
@@ -432,6 +444,10 @@ void CaptureCoordinator::teardownSockets() {
   m_ctlListener->stop();
   m_cursorTimer->stop();
   m_pendingRetryTimer->stop();
+  clearPendingBufs();
+}
+
+void CaptureCoordinator::clearPendingBufs() {
   for (auto &[slot, pending] : m_pendingBufs) {
     ::close(pending.fd);
     if (pending.syncFd >= 0) {
@@ -454,6 +470,9 @@ void CaptureCoordinator::handleDetach() {
   for (auto *item : m_items) {
     item->requestDetach();
   }
+  /* the next Wallpaper Engine session may number its channels differently */
+  m_channelItems.clear();
+  clearPendingBufs();
   qInfo() << "[ctl] detached, released all buffers";
 }
 
