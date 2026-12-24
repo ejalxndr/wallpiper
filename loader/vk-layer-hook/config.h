@@ -24,6 +24,7 @@
 #pragma once
 
 #define WP_CAPTURE_LOG_PATH "/tmp/wallpiper-siphon.log"
+#define WP_CAPTURE_CHANNEL_LOCK_FORMAT "/tmp/wallpiper-capture-channel-%u.lock"
 
 #define WP_CAPTURE_SLOT_COUNT 3
 #define WP_MAX_CAPTURE_CHANNELS 4

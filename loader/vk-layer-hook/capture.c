@@ -29,8 +29,12 @@
 #include "wallpiper/vk_format.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -544,16 +548,60 @@ static wp_swapchain_state_t *find_swapchain_locked(wp_device_data_t *dd,
 
 static pthread_mutex_t g_channel_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_channel_in_use[WP_MAX_CAPTURE_CHANNELS];
+static int g_channel_lock_fd[WP_MAX_CAPTURE_CHANNELS];
+
+typedef enum {
+  WP_CHANNEL_LOCK_TAKEN,
+  WP_CHANNEL_LOCK_BUSY,
+  WP_CHANNEL_LOCK_UNAVAILABLE,
+} wp_channel_lock_result_t;
+
+/*
+ * Wallpaper Engine renders scene and web wallpapers in separate processes
+ * (wallpaper64.exe and webwallpaper64.exe), and each loads this layer. Wire
+ * channels are shared across all of them on one capture socket, so a channel
+ * is claimed with an flock on a per-channel file. The kernel releases the lock
+ * when the holder exits, so a crashed renderer never leaks its channel.
+ */
+static wp_channel_lock_result_t try_lock_wire_channel(uint32_t channel,
+                                                      int *out_fd) {
+  char path[64];
+  snprintf(path, sizeof(path), WP_CAPTURE_CHANNEL_LOCK_FORMAT, channel);
+  int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return WP_CHANNEL_LOCK_UNAVAILABLE;
+  }
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    int err = errno;
+    close(fd);
+    return err == EWOULDBLOCK ? WP_CHANNEL_LOCK_BUSY
+                              : WP_CHANNEL_LOCK_UNAVAILABLE;
+  }
+  *out_fd = fd;
+  return WP_CHANNEL_LOCK_TAKEN;
+}
 
 static bool alloc_wire_channel(uint32_t *out) {
   pthread_mutex_lock(&g_channel_mutex);
   for (uint32_t i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-    if (!g_channel_in_use[i]) {
-      g_channel_in_use[i] = true;
-      *out = i;
-      pthread_mutex_unlock(&g_channel_mutex);
-      return true;
+    if (g_channel_in_use[i]) {
+      continue;
     }
+    int fd = -1;
+    wp_channel_lock_result_t lock = try_lock_wire_channel(i, &fd);
+    if (lock == WP_CHANNEL_LOCK_BUSY) {
+      continue;
+    }
+    if (lock == WP_CHANNEL_LOCK_UNAVAILABLE) {
+      WP_LOG("alloc_wire_channel: cannot lock channel %u, falling back to "
+             "process-local allocation (may collide with other renderers)",
+             i);
+    }
+    g_channel_in_use[i] = true;
+    g_channel_lock_fd[i] = fd;
+    *out = i;
+    pthread_mutex_unlock(&g_channel_mutex);
+    return true;
   }
   pthread_mutex_unlock(&g_channel_mutex);
   return false;
@@ -562,7 +610,11 @@ static bool alloc_wire_channel(uint32_t *out) {
 static void free_wire_channel(uint32_t channel) {
   if (channel < WP_MAX_CAPTURE_CHANNELS) {
     pthread_mutex_lock(&g_channel_mutex);
+    if (g_channel_in_use[channel] && g_channel_lock_fd[channel] >= 0) {
+      close(g_channel_lock_fd[channel]);
+    }
     g_channel_in_use[channel] = false;
+    g_channel_lock_fd[channel] = -1;
     pthread_mutex_unlock(&g_channel_mutex);
   }
 }
