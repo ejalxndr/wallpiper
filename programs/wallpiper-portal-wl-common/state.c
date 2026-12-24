@@ -56,32 +56,53 @@ wp_wl_output_t *wp_wl_find_output_for_channel(wp_wl_state_t *state,
   return NULL;
 }
 
-static wp_wl_output_t *claim_output_for_position(wp_wl_state_t *state,
-                                                 uint32_t channel,
-                                                 int32_t geom_x,
-                                                 int32_t geom_y) {
+static wp_wl_output_t *find_output_at_position(wp_wl_state_t *state, int32_t x,
+                                               int32_t y) {
   char name[64];
-  if (wp_wl_x11_output_for_position(geom_x, geom_y, name, sizeof(name))) {
-    wp_wl_output_t *out = find_output_by_name(state, name);
-    if (out) {
-      out->has_bound_channel = true;
-      out->bound_channel = channel;
-      printf("[socket] channel %u matched by XRandR output name \"%s\"\n",
-             channel, name);
-      return out;
+  if (wp_wl_x11_output_for_position(x, y, name, sizeof(name)) &&
+      name[0] != '\0') {
+    for (size_t i = 0; i < state->output_count; i++) {
+      wp_wl_output_t *out = &state->outputs[i];
+      if (out->known && strcmp(out->name, name) == 0) {
+        return out;
+      }
     }
   }
 
   for (size_t i = 0; i < state->output_count; i++) {
     wp_wl_output_t *out = &state->outputs[i];
-    if (out->known && !out->has_bound_channel && out->x == geom_x &&
-        out->y == geom_y) {
-      out->has_bound_channel = true;
-      out->bound_channel = channel;
+    if (out->known && out->x == x && out->y == y) {
       return out;
     }
   }
   return NULL;
+}
+
+/*
+ * The newest stream at a position owns that output. Channels are recycled
+ * between renderers, and nothing tells us when a stream ends, so both this
+ * channel's old output and the output's old channel may be stale.
+ */
+static wp_wl_output_t *claim_output_for_position(wp_wl_state_t *state,
+                                                 uint32_t channel,
+                                                 int32_t geom_x,
+                                                 int32_t geom_y) {
+  wp_wl_output_t *out = find_output_at_position(state, geom_x, geom_y);
+  if (!out) {
+    return NULL;
+  }
+  wp_wl_output_t *previous = wp_wl_find_output_for_channel(state, channel);
+  if (previous == out) {
+    return out;
+  }
+  if (previous) {
+    previous->has_bound_channel = false;
+  }
+  out->has_bound_channel = true;
+  out->bound_channel = channel;
+  printf("[socket] channel %u bound to output \"%s\" at position (%d,%d)\n",
+         channel, out->name, geom_x, geom_y);
+  return out;
 }
 
 static bool all_outputs_known(wp_wl_state_t *state) {
@@ -146,21 +167,21 @@ static bool try_register_buf(wp_wl_state_t *state, uint32_t channel,
                              int32_t geom_x, int32_t geom_y, int fd) {
   uint32_t local_idx = wire_slot % WP_WL_CAPTURE_SLOT_COUNT;
 
-  wp_wl_output_t *out = wp_wl_find_output_for_channel(state, channel);
+  wp_wl_output_t *out = NULL;
+  if (has_geometry) {
+    out = claim_output_for_position(state, channel, geom_x, geom_y);
+  }
   if (!out) {
-    if (has_geometry) {
-      out = claim_output_for_position(state, channel, geom_x, geom_y);
-    }
-    if (!out) {
-      out = claim_output_for_size(state, channel, width, height);
-    }
+    out = wp_wl_find_output_for_channel(state, channel);
+  }
+  if (!out) {
+    out = claim_output_for_size(state, channel, width, height);
     if (!out) {
       return false;
     }
     printf("[socket] channel %u bound to output=%p at (%d,%d) for stream "
-           "%ux%u%s\n",
-           channel, (void *)out->output, out->x, out->y, width, height,
-           has_geometry ? " (matched by real window position)" : "");
+           "%ux%u\n",
+           channel, (void *)out->output, out->x, out->y, width, height);
   }
 
   wp_wl_slot_t *slot = &out->slots[local_idx];

@@ -373,6 +373,30 @@ static wp_i3_output_t *find_output_for_channel(wp_i3_state_t *state,
   return NULL;
 }
 
+/*
+ * The newest stream at a position owns that output. Channels are recycled
+ * between renderers, and nothing tells us when a stream ends, so both this
+ * channel's old output and the output's old channel may be stale.
+ */
+static wp_i3_output_t *claim_output_for_position(wp_i3_state_t *state,
+                                                 uint32_t channel, int32_t x,
+                                                 int32_t y) {
+  for (size_t i = 0; i < state->output_count; i++) {
+    wp_i3_output_t *out = &state->outputs[i];
+    if (!out->known || out->x != x || out->y != y) {
+      continue;
+    }
+    wp_i3_output_t *previous = find_output_for_channel(state, channel);
+    if (previous) {
+      previous->has_bound_channel = false;
+    }
+    out->has_bound_channel = true;
+    out->bound_channel = channel;
+    return out;
+  }
+  return NULL;
+}
+
 static wp_i3_output_t *claim_output_for_size(wp_i3_state_t *state,
                                              uint32_t channel, uint32_t width,
                                              uint32_t height) {
@@ -405,7 +429,8 @@ static wp_i3_output_t *claim_output_for_size(wp_i3_state_t *state,
 
 static void handle_buf(wp_i3_state_t *state, uint32_t wire_slot, uint32_t width,
                        uint32_t height, uint32_t format, uint32_t stride,
-                       uint64_t modifier, int fd) {
+                       uint64_t modifier, bool has_geometry, int32_t geom_x,
+                       int32_t geom_y, int fd) {
   uint32_t channel = wire_slot / WP_I3_CAPTURE_SLOT_COUNT;
   uint32_t local_idx = wire_slot % WP_I3_CAPTURE_SLOT_COUNT;
   if (channel >= WP_I3_MAX_CAPTURE_CHANNELS) {
@@ -425,7 +450,13 @@ static void handle_buf(wp_i3_state_t *state, uint32_t wire_slot, uint32_t width,
     return;
   }
 
-  wp_i3_output_t *out = find_output_for_channel(state, channel);
+  wp_i3_output_t *out = NULL;
+  if (has_geometry) {
+    out = claim_output_for_position(state, channel, geom_x, geom_y);
+  }
+  if (!out) {
+    out = find_output_for_channel(state, channel);
+  }
   if (!out) {
     out = claim_output_for_size(state, channel, width, height);
     if (!out) {
@@ -536,7 +567,8 @@ static void handle_capture_event(wp_i3_state_t *state,
       close(event->fds[1]);
     }
     handle_buf(state, event->slot, event->width, event->height, event->format,
-               event->stride, event->modifier, image_fd);
+               event->stride, event->modifier, event->has_geometry,
+               event->geom_x, event->geom_y, image_fd);
     break;
   }
   case WP_CAPTURE_EVENT_FRAME: {
