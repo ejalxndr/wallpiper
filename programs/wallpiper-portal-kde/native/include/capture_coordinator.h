@@ -60,6 +60,7 @@ private:
   void teardownSockets();
 
   WallpaperCaptureItem *channelItem(uint32_t channel) const;
+  WallpaperCaptureItem *itemAtPosition(qint32 x, qint32 y) const;
   WallpaperCaptureItem *claimItemForPosition(uint32_t channel, qint32 x,
                                              qint32 y);
   WallpaperCaptureItem *claimItemForSize(uint32_t channel, quint32 width,
@@ -79,6 +80,7 @@ private:
                 quint32 stride, quint64 modifier, bool hasGeometry,
                 qint32 geomX, qint32 geomY, int fd, int syncFd);
   void retryPendingBufs();
+  void clearPendingBufs();
 
   struct PendingBuf {
     quint32 width = 0;
