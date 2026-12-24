@@ -122,16 +122,6 @@ static gboolean find_monitor_for_position(WallpiperPortalState *state, gint32 x,
     if (g_strcmp0(names[j], x11_name) != 0) {
       continue;
     }
-    for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-      if (state->channels[i].active &&
-          state->channels[i].monitor.x == monitors[j].x &&
-          state->channels[i].monitor.y == monitors[j].y) {
-        g_warning("wallpiper-gnome: XRandR output %s (Mutter monitor at "
-                  "%d,%d) already claimed by another channel",
-                  x11_name, monitors[j].x, monitors[j].y);
-        return FALSE;
-      }
-    }
     *out = monitors[j];
     return TRUE;
   }
@@ -140,6 +130,30 @@ static gboolean find_monitor_for_position(WallpiperPortalState *state, gint32 x,
             "found among Mutter's monitors",
             x11_name, x, y);
   return FALSE;
+}
+
+static gboolean channel_is_on_monitor(const WallpiperCaptureChannel *ch,
+                                      const WallpiperMonitorGeometry *m) {
+  return ch->active && ch->monitor.x == m->x && ch->monitor.y == m->y;
+}
+
+/*
+ * The newest stream at a position owns that monitor. Channels are recycled
+ * between renderers, and nothing tells us when a stream ends, so both this
+ * channel's old monitor and the monitor's old channel may be stale.
+ */
+static void release_stale_bindings(WallpiperPortalState *state,
+                                   WallpiperCaptureChannel *ch,
+                                   const WallpiperMonitorGeometry *monitor) {
+  if (channel_is_on_monitor(ch, monitor)) {
+    return;
+  }
+  channel_clear(ch);
+  for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
+    if (channel_is_on_monitor(&state->channels[i], monitor)) {
+      channel_clear(&state->channels[i]);
+    }
+  }
 }
 
 static ClutterActor *create_channel_actor(WallpiperPortalState *state,
@@ -249,12 +263,16 @@ static void handle_buf_message(WallpiperPortalState *state, char **parts,
   guint32 local_idx = wire_slot % WP_CAPTURE_SLOT_COUNT;
   WallpiperCaptureChannel *ch = &state->channels[channel_idx];
 
-  if (!ch->active) {
-    WallpiperMonitorGeometry monitor;
-    gboolean matched = FALSE;
-    if (has_geometry) {
-      matched = find_monitor_for_position(state, geom_x, geom_y, &monitor);
+  WallpiperMonitorGeometry monitor;
+  gboolean matched = FALSE;
+  if (has_geometry) {
+    matched = find_monitor_for_position(state, geom_x, geom_y, &monitor);
+    if (matched) {
+      release_stale_bindings(state, ch, &monitor);
     }
+  }
+
+  if (!ch->active) {
     if (!matched) {
       matched = find_monitor_for_size(state, width, height, &monitor);
     }
