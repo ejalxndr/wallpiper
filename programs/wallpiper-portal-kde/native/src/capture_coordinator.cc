@@ -358,9 +358,13 @@ CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
     return item;
   }
 
-  std::erase_if(m_channelItems, [channel, item](const auto &binding) {
-    return binding.first == channel || binding.second == item;
-  });
+  for (auto it = m_channelItems.begin(); it != m_channelItems.end();) {
+    if (it->first == channel || it->second == item) {
+      it = m_channelItems.erase(it);
+    } else {
+      ++it;
+    }
+  }
   m_channelItems[channel] = item;
 
   QScreen *screen = item->window() ? item->window()->screen() : nullptr;
