@@ -68,5 +68,7 @@ void wp_tray_files_spawn_watchers(void);
 
 void wp_tray_state_on_menu_dump_changed(const wp_tray_entries_t *entries);
 void wp_tray_state_on_icon_changed(wp_tray_icon_t *icon);
+/* Wallpaper Engine's application icon, to derive a sharp tray icon from */
+void wp_tray_state_on_hires_icon(const wp_tray_icon_t *icon);
 
 void wp_tray_dbus_start(void);
