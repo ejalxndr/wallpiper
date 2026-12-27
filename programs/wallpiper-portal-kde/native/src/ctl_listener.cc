@@ -83,6 +83,14 @@ void CtlListener::setRenderNodeProvider(RenderNodeProvider provider) {
   m_renderNodeProvider = std::move(provider);
 }
 
+void CtlListener::setVideoHandler(VideoHandler handler) {
+  m_videoHandler = std::move(handler);
+}
+
+void CtlListener::setVideoSettingsHandler(VideoSettingsHandler handler) {
+  m_videoSettingsHandler = std::move(handler);
+}
+
 void CtlListener::run() {
   const std::string path =
       WallpiperProtocol::ctlSocketPath(m_portalName).toStdString();
@@ -213,6 +221,37 @@ void CtlListener::handleConnection(int clientFd) {
       response = WallpiperProtocol::CtlResponseOk{};
     } else {
       response = WallpiperProtocol::CtlResponseErr{err.toStdString()};
+    }
+    break;
+  }
+  case WallpiperProtocol::CtlRequest::Video: {
+    auto video = WallpiperProtocol::parseCtlRequestVideo(line);
+    if (!video) {
+      response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
+    } else if (m_videoHandler) {
+      m_videoHandler(&video->monitor, video->path);
+      response = WallpiperProtocol::CtlResponseOk{};
+    }
+    break;
+  }
+  case WallpiperProtocol::CtlRequest::VideoSettings: {
+    auto settings = WallpiperProtocol::parseCtlRequestVideoSettings(line);
+    if (!settings) {
+      response =
+          WallpiperProtocol::CtlResponseErr{"malformed video settings request"};
+    } else if (m_videoSettingsHandler) {
+      m_videoSettingsHandler(*settings);
+      response = WallpiperProtocol::CtlResponseOk{};
+    }
+    break;
+  }
+  case WallpiperProtocol::CtlRequest::VideoOff: {
+    auto off = WallpiperProtocol::parseCtlRequestVideoOff(line);
+    if (!off) {
+      response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
+    } else if (m_videoHandler) {
+      m_videoHandler(off->all ? nullptr : &off->monitor, QString());
+      response = WallpiperProtocol::CtlResponseOk{};
     }
     break;
   }

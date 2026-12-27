@@ -289,7 +289,140 @@ std::optional<CtlRequest> parseCtlRequest(const std::string &line) {
     return CtlRequest::RenderNode;
   if (trimmed.rfind("CAPTURE ", 0) == 0)
     return CtlRequest::Capture;
+  if (trimmed == "VIDEO_OFF" || trimmed.rfind("VIDEO_OFF ", 0) == 0)
+    return CtlRequest::VideoOff;
+  if (trimmed.rfind("VIDEO_SETTINGS ", 0) == 0)
+    return CtlRequest::VideoSettings;
+  if (trimmed.rfind("VIDEO ", 0) == 0)
+    return CtlRequest::Video;
   return std::nullopt;
+}
+
+namespace {
+std::string trimmedLine(const std::string &line) {
+  std::string trimmed = line;
+  while (!trimmed.empty() &&
+         std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+    trimmed.pop_back();
+  }
+  return trimmed;
+}
+
+/* reads "<index> <col> <row>" */
+bool readVideoMonitor(std::istringstream &stream, VideoMonitor &out) {
+  long values[3];
+  for (long &value : values) {
+    std::string token;
+    if (!(stream >> token)) {
+      return false;
+    }
+    try {
+      size_t consumed = 0;
+      value = std::stol(token, &consumed);
+      if (consumed != token.size() || value < 0 || value >= 64) {
+        return false;
+      }
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+  out.index = static_cast<int>(values[0]);
+  out.col = static_cast<int>(values[1]);
+  out.row = static_cast<int>(values[2]);
+  return true;
+}
+} // namespace
+
+std::optional<VideoRequest> parseCtlRequestVideo(const std::string &line) {
+  std::string trimmed = trimmedLine(line);
+  if (trimmed.rfind("VIDEO ", 0) != 0) {
+    return std::nullopt;
+  }
+  std::istringstream stream(trimmed.substr(6));
+  VideoRequest request;
+  if (!readVideoMonitor(stream, request.monitor)) {
+    return std::nullopt;
+  }
+  std::string path;
+  std::getline(stream, path);
+  size_t start = 0;
+  while (start < path.size() &&
+         std::isspace(static_cast<unsigned char>(path[start]))) {
+    ++start;
+  }
+  path = path.substr(start);
+  if (path.empty() || path[0] != '/') {
+    return std::nullopt;
+  }
+  request.path = QString::fromStdString(path);
+  return request;
+}
+
+std::optional<VideoOffRequest> parseCtlRequestVideoOff(const std::string &line) {
+  std::string trimmed = trimmedLine(line);
+  VideoOffRequest request;
+  if (trimmed == "VIDEO_OFF") {
+    return request;
+  }
+  if (trimmed.rfind("VIDEO_OFF ", 0) != 0) {
+    return std::nullopt;
+  }
+  std::istringstream stream(trimmed.substr(10));
+  if (!readVideoMonitor(stream, request.monitor)) {
+    return std::nullopt;
+  }
+  request.all = false;
+  return request;
+}
+
+std::optional<VideoSettingsRequest>
+parseCtlRequestVideoSettings(const std::string &line) {
+  std::string trimmed = trimmedLine(line);
+  if (trimmed.rfind("VIDEO_SETTINGS ", 0) != 0) {
+    return std::nullopt;
+  }
+  auto isRule = [](const std::string &value) {
+    return value == "run" || value == "pause" || value == "stop" ||
+           value == "mute";
+  };
+  VideoSettingsRequest request;
+  std::istringstream stream(trimmed.substr(15));
+  if (!readVideoMonitor(stream, request.monitor)) {
+    return std::nullopt;
+  }
+  VideoSettings &settings = request.settings;
+  std::string pair;
+  while (stream >> pair) {
+    size_t eq = pair.find('=');
+    if (eq == std::string::npos) {
+      return std::nullopt;
+    }
+    std::string key = pair.substr(0, eq);
+    std::string value = pair.substr(eq + 1);
+    if (key == "volume") {
+      try {
+        size_t consumed = 0;
+        int volume = std::stoi(value, &consumed);
+        if (consumed != value.size() || volume < 0 || volume > 100) {
+          return std::nullopt;
+        }
+        settings.volume = volume;
+      } catch (const std::exception &) {
+        return std::nullopt;
+      }
+    } else if (isRule(value)) {
+      QString rule = QString::fromStdString(value);
+      if (key == "fullscreen") {
+        settings.fullscreen = rule;
+      } else if (key == "maximized") {
+        settings.maximized = rule;
+      } else if (key == "focus") {
+        settings.focus = rule;
+      }
+      /* unknown keys are ignored, for forward compatibility */
+    }
+  }
+  return request;
 }
 
 std::optional<CtlRequestCapture> parseCtlRequestCapture(const std::string &line) {
@@ -351,7 +484,11 @@ std::string encodeCtlRequest(CtlRequest request) {
   case CtlRequest::RenderNode:
     return "RENDER_NODE\n";
   case CtlRequest::Capture:
+  case CtlRequest::Video:
+  case CtlRequest::VideoSettings:
     return {};
+  case CtlRequest::VideoOff:
+    return "VIDEO_OFF\n";
   }
   return {};
 }

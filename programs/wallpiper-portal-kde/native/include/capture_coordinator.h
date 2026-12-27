@@ -26,6 +26,9 @@
 #include "protocol.h"
 
 #include <QObject>
+#include <QUrl>
+
+#include <map>
 
 #include <atomic>
 #include <cstdint>
@@ -74,6 +77,11 @@ private:
   std::optional<WallpiperProtocol::MonitorGeometry>
   geometryFromActiveItem() const;
   void handleDetach();
+  void handleNativeVideo(const WallpiperProtocol::VideoMonitor *monitor,
+                         const QString &path);
+  void handleNativeVideoSettings(
+      const WallpiperProtocol::VideoSettingsRequest &request);
+  void applyNativeVideos();
   void handleSetDebug(bool enabled);
 
   void handleBuf(quint32 slot, quint32 width, quint32 height, quint32 format,
@@ -105,6 +113,13 @@ private:
 
   std::unordered_map<quint32, PendingBuf> m_pendingBufs;
   std::unordered_set<uint32_t> m_loggedDroppedChannels;
+  /* native video per Wallpaper Engine monitor index */
+  struct NativeVideo {
+    WallpiperProtocol::VideoMonitor monitor;
+    QUrl url;
+    WallpiperProtocol::VideoSettings settings;
+  };
+  std::map<int, NativeVideo> m_nativeVideos;
 
   /* A copy of every slot's last announced buffer (fd duplicated, no sync fd).
    * Buffers are announced once per swapchain, so when Plasma recreates a

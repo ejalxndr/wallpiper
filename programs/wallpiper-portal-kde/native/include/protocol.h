@@ -105,10 +105,57 @@ enum class CtlRequest {
   Ping,
   Capture,
   RenderNode,
+  Video,
+  VideoOff,
+  VideoSettings,
 };
 
 std::optional<CtlRequest> parseCtlRequest(const std::string &line);
 std::string encodeCtlRequest(CtlRequest request);
+
+/* One of Wallpaper Engine's monitors: its index ("MonitorN") and its cell in
+ * Wallpaper Engine's monitor grid (column/row from left/top). */
+struct VideoMonitor {
+  int index = 0;
+  int col = 0;
+  int row = 0;
+};
+
+/* "VIDEO <index> <col> <row> <path>": play a video natively on a monitor */
+struct VideoRequest {
+  VideoMonitor monitor;
+  QString path;
+};
+/* Only valid to call when parseCtlRequest() returned CtlRequest::Video */
+std::optional<VideoRequest> parseCtlRequestVideo(const std::string &line);
+
+/* "VIDEO_OFF <index> <col> <row>", or "VIDEO_OFF" for every monitor */
+struct VideoOffRequest {
+  bool all = true;
+  VideoMonitor monitor;
+};
+/* Only valid to call when parseCtlRequest() returned CtlRequest::VideoOff */
+std::optional<VideoOffRequest> parseCtlRequestVideoOff(const std::string &line);
+
+/* How a monitor's native video follows Wallpaper Engine's settings. Rules are
+ * Wallpaper Engine's playback values: "run", "pause", "stop" or "mute". */
+struct VideoSettings {
+  int volume = 0; /* 0-100 */
+  QString fullscreen = QStringLiteral("run");
+  QString maximized = QStringLiteral("run");
+  QString focus = QStringLiteral("run");
+};
+
+/* "VIDEO_SETTINGS <index> <col> <row> volume=.. fullscreen=.. maximized=..
+ * focus=.." */
+struct VideoSettingsRequest {
+  VideoMonitor monitor;
+  VideoSettings settings;
+};
+/* Only valid to call when parseCtlRequest() returned
+ * CtlRequest::VideoSettings */
+std::optional<VideoSettingsRequest>
+parseCtlRequestVideoSettings(const std::string &line);
 
 struct CtlRequestCapture {
   uint32_t channel = 0;

@@ -49,6 +49,11 @@ public:
       std::function<bool(uint32_t channel, const QString &path, QString &err)>;
   using RenderNodeProvider =
       std::function<std::optional<std::pair<uint32_t, uint32_t>>()>;
+  /* monitor null: every monitor; empty path: stop native playback */
+  using VideoHandler = std::function<void(
+      const WallpiperProtocol::VideoMonitor *monitor, const QString &path)>;
+  using VideoSettingsHandler =
+      std::function<void(const WallpiperProtocol::VideoSettingsRequest &)>;
 
   explicit CtlListener(QString portalName, QObject *parent = nullptr);
   ~CtlListener() override;
@@ -62,6 +67,8 @@ public:
   void setDebugHandler(DebugHandler handler);
   void setCaptureHandler(CaptureHandler handler);
   void setRenderNodeProvider(RenderNodeProvider provider);
+  void setVideoHandler(VideoHandler handler);
+  void setVideoSettingsHandler(VideoSettingsHandler handler);
 
 private:
   void run();
@@ -78,6 +85,8 @@ private:
   DebugHandler m_debugHandler;
   CaptureHandler m_captureHandler;
   RenderNodeProvider m_renderNodeProvider;
+  VideoHandler m_videoHandler;
+  VideoSettingsHandler m_videoSettingsHandler;
 };
 
 } // namespace WallpiperKde
