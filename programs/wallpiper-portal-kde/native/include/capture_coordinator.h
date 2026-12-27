@@ -52,6 +52,7 @@ public:
 
   void registerItem(WallpaperCaptureItem *item);
   void unregisterItem(WallpaperCaptureItem *item);
+  void setNativeVideoSupported(bool supported);
   void reevaluateActiveItem();
   bool captureChannel(uint32_t channel, const QString &path, QString &err);
 
@@ -120,6 +121,7 @@ private:
     WallpiperProtocol::VideoSettings settings;
   };
   std::map<int, NativeVideo> m_nativeVideos;
+  std::optional<bool> m_nativeVideoSupported;
 
   /* A copy of every slot's last announced buffer (fd duplicated, no sync fd).
    * Buffers are announced once per swapchain, so when Plasma recreates a

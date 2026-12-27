@@ -173,17 +173,24 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
   });
   m_ctlListener->setVideoHandler(
       [this](const WallpiperProtocol::VideoMonitor *monitor,
-             const QString &path) {
+             const QString &path, QString &err) -> bool {
         std::optional<WallpiperProtocol::VideoMonitor> target;
         if (monitor) {
           target = *monitor;
         }
         QMetaObject::invokeMethod(
             this,
-            [this, target, path]() {
-              handleNativeVideo(target ? &*target : nullptr, path);
+            [this, target, path, &err]() {
+              if (m_nativeVideoSupported == false) {
+                err = QStringLiteral("unrecognized command");
+              } else if (!m_nativeVideoSupported && !path.isEmpty()) {
+                err = QStringLiteral("native video not ready");
+              } else {
+                handleNativeVideo(target ? &*target : nullptr, path);
+              }
             },
             Qt::BlockingQueuedConnection);
+        return err.isEmpty();
       });
   m_ctlListener->setVideoSettingsHandler(
       [this](const WallpiperProtocol::VideoSettingsRequest &request) {
@@ -608,6 +615,17 @@ void CaptureCoordinator::handleDetach() {
   forgetKnownBufs();
   m_loggedDroppedChannels.clear();
   qInfo() << "[ctl] detached, released all buffers";
+}
+
+void CaptureCoordinator::setNativeVideoSupported(bool supported) {
+  if (m_nativeVideoSupported == supported) {
+    return;
+  }
+  m_nativeVideoSupported = supported;
+  if (!supported) {
+    qWarning() << "[coordinator] can't load the native video player, is Qt "
+                  "Multimedia installed? Wallpaper Engine will play videos";
+  }
 }
 
 void CaptureCoordinator::handleNativeVideo(

@@ -229,8 +229,12 @@ void CtlListener::handleConnection(int clientFd) {
     if (!video) {
       response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
     } else if (m_videoHandler) {
-      m_videoHandler(&video->monitor, video->path);
-      response = WallpiperProtocol::CtlResponseOk{};
+      QString err;
+      if (m_videoHandler(&video->monitor, video->path, err)) {
+        response = WallpiperProtocol::CtlResponseOk{};
+      } else {
+        response = WallpiperProtocol::CtlResponseErr{err.toStdString()};
+      }
     }
     break;
   }
@@ -250,8 +254,12 @@ void CtlListener::handleConnection(int clientFd) {
     if (!off) {
       response = WallpiperProtocol::CtlResponseErr{"malformed video request"};
     } else if (m_videoHandler) {
-      m_videoHandler(off->all ? nullptr : &off->monitor, QString());
-      response = WallpiperProtocol::CtlResponseOk{};
+      QString err;
+      if (m_videoHandler(off->all ? nullptr : &off->monitor, QString(), err)) {
+        response = WallpiperProtocol::CtlResponseOk{};
+      } else {
+        response = WallpiperProtocol::CtlResponseErr{err.toStdString()};
+      }
     }
     break;
   }
