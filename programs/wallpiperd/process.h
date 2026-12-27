@@ -35,3 +35,15 @@ void wp_kill_pids_gracefully(const int *pids, size_t count);
 void wp_find_renderer_pids(wp_pid_list_t *out);
 void wp_find_picker_pids(wp_pid_list_t *out);
 void wp_find_webwallpaper_pids(wp_pid_list_t *out);
+
+/* Tears down every process living in Wallpaper Engine's Wine prefix:
+ * asks the prefix's wineserver to shut down (so the registry is saved), then
+ * SIGKILLs anything still carrying the prefix's STEAM_COMPAT_DATA_PATH.
+ *
+ * Needed because the LD_PRELOAD guardian is a 64-bit library and cannot load
+ * into 32-bit Wine processes such as wallpaper32.exe. A surviving
+ * wallpaper32.exe keeps the old wineserver (and Wallpaper Engine's
+ * single-instance state) alive, and the next launch hands off to it; it then
+ * respawns the renderer with the previous daemon's (dead) guardian PID, which
+ * immediately self-terminates, leaving a black wallpaper. */
+void wp_terminate_wine_prefix(const char *reason);
