@@ -32,6 +32,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QGuiApplication>
+#include <QQuickWindow>
 #include <QScreen>
 #include <QTimer>
 
@@ -41,6 +42,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <unistd.h>
 
@@ -169,6 +171,26 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
         this, [this, enabled]() { handleSetDebug(enabled); },
         Qt::BlockingQueuedConnection);
   });
+  m_ctlListener->setVideoHandler(
+      [this](const WallpiperProtocol::VideoMonitor *monitor,
+             const QString &path) {
+        std::optional<WallpiperProtocol::VideoMonitor> target;
+        if (monitor) {
+          target = *monitor;
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, target, path]() {
+              handleNativeVideo(target ? &*target : nullptr, path);
+            },
+            Qt::BlockingQueuedConnection);
+      });
+  m_ctlListener->setVideoSettingsHandler(
+      [this](const WallpiperProtocol::VideoSettingsRequest &request) {
+        QMetaObject::invokeMethod(
+            this, [this, request]() { handleNativeVideoSettings(request); },
+            Qt::BlockingQueuedConnection);
+      });
   m_ctlListener->setCaptureHandler(
       [this](uint32_t channel, const QString &path, QString &err) -> bool {
         return captureChannel(channel, path, err);
@@ -194,6 +216,16 @@ void CaptureCoordinator::registerItem(WallpaperCaptureItem *item) {
     return;
   }
   m_items.push_back(item);
+  /* native videos are assigned by screen position */
+  auto watchScreen = [this](QQuickWindow *window) {
+    if (window) {
+      connect(window, &QWindow::screenChanged, this,
+              &CaptureCoordinator::applyNativeVideos, Qt::UniqueConnection);
+    }
+    applyNativeVideos();
+  };
+  connect(item, &QQuickItem::windowChanged, this, watchScreen);
+  watchScreen(item->window());
   ensureSocketsBound();
   reevaluateActiveItem();
   retryPendingBufs();
@@ -234,6 +266,7 @@ void CaptureCoordinator::reevaluateActiveItem() {
   if (!candidate && !m_items.empty()) {
     candidate = m_items.front();
   }
+  applyNativeVideos();
   if (candidate == m_primaryItem) {
     return;
   }
@@ -405,6 +438,13 @@ void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
                                    ::dup(fd), -1};
   }
   m_channelLastFrameMs[channel] = QDateTime::currentMSecsSinceEpoch();
+  if (slot % kCaptureSlotCount == 0) {
+    qInfo() << "[coordinator] channel" << channel << "buffers" << width << "x"
+            << height
+            << (hasGeometry
+                    ? QStringLiteral("at %1,%2").arg(geomX).arg(geomY)
+                    : QStringLiteral("without position"));
+  }
   WallpaperCaptureItem *item =
       claimItem(channel, width, height, hasGeometry, geomX, geomY);
   if (item) {
@@ -557,6 +597,8 @@ CaptureCoordinator::geometryFromActiveItem() const {
 }
 
 void CaptureCoordinator::handleDetach() {
+  /* the daemon is going away; native playback must not outlive it */
+  handleNativeVideo(nullptr, QString());
   for (auto *item : m_items) {
     item->requestDetach();
   }
@@ -564,7 +606,113 @@ void CaptureCoordinator::handleDetach() {
   m_channelItems.clear();
   clearPendingBufs();
   forgetKnownBufs();
+  m_loggedDroppedChannels.clear();
   qInfo() << "[ctl] detached, released all buffers";
+}
+
+void CaptureCoordinator::handleNativeVideo(
+    const WallpiperProtocol::VideoMonitor *monitor, const QString &path) {
+  if (!monitor) {
+    if (path.isEmpty()) {
+      m_nativeVideos.clear();
+    }
+  } else if (path.isEmpty()) {
+    m_nativeVideos.erase(monitor->index);
+  } else {
+    NativeVideo &video = m_nativeVideos[monitor->index];
+    video.monitor = *monitor;
+    video.url = QUrl::fromLocalFile(path);
+  }
+  qInfo() << "[ctl] native video ->"
+          << (monitor ? QStringLiteral("monitor %1").arg(monitor->index)
+                      : QStringLiteral("all monitors"))
+          << (path.isEmpty() ? QStringLiteral("off") : path);
+  applyNativeVideos();
+}
+
+void CaptureCoordinator::handleNativeVideoSettings(
+    const WallpiperProtocol::VideoSettingsRequest &request) {
+  auto it = m_nativeVideos.find(request.monitor.index);
+  if (it == m_nativeVideos.end()) {
+    return;
+  }
+  it->second.settings = request.settings;
+  qInfo() << "[ctl] native video settings: monitor" << request.monitor.index
+          << "volume" << request.settings.volume << "fullscreen"
+          << request.settings.fullscreen << "maximized"
+          << request.settings.maximized << "focus" << request.settings.focus;
+  applyNativeVideos();
+}
+
+/* Gives each screen the native video of the Wallpaper Engine monitor that
+ * corresponds to it: the one in the same cell of the monitor grid, where
+ * screens are ranked by position. A lone screen shows the lowest-numbered
+ * monitor's. Each distinct video plays its audio from one screen only. */
+void CaptureCoordinator::applyNativeVideos() {
+  std::vector<int> xs, ys;
+  for (auto *item : m_items) {
+    QScreen *screen = item->window() ? item->window()->screen() : nullptr;
+    if (screen) {
+      xs.push_back(screen->geometry().x());
+      ys.push_back(screen->geometry().y());
+    }
+  }
+  auto rankOf = [](std::vector<int> values, int value) {
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    return static_cast<int>(
+        std::lower_bound(values.begin(), values.end(), value) - values.begin());
+  };
+
+  std::vector<QUrl> audible;
+  /* primary screen first, so it keeps the audio when screens share a video */
+  std::vector<WallpaperCaptureItem *> ordered;
+  if (m_primaryItem) {
+    ordered.push_back(m_primaryItem);
+  }
+  for (auto *item : m_items) {
+    if (item != m_primaryItem) {
+      ordered.push_back(item);
+    }
+  }
+  for (auto *item : ordered) {
+    const NativeVideo *video = nullptr;
+    if (m_items.size() == 1) {
+      if (!m_nativeVideos.empty()) {
+        video = &m_nativeVideos.begin()->second;
+      }
+    } else if (QScreen *screen =
+                   item->window() ? item->window()->screen() : nullptr) {
+      int col = rankOf(xs, screen->geometry().x());
+      int row = rankOf(ys, screen->geometry().y());
+      for (const auto &[index, candidate] : m_nativeVideos) {
+        if (candidate.monitor.col == col && candidate.monitor.row == row) {
+          video = &candidate;
+          break;
+        }
+      }
+    }
+    QUrl url = video ? video->url : QUrl();
+    if (url != item->nativeVideo()) {
+      QScreen *screen = item->window() ? item->window()->screen() : nullptr;
+      qInfo() << "[coordinator] screen"
+              << (screen ? screen->name() : QStringLiteral("<none>"))
+              << "native video ->"
+              << (video ? QStringLiteral("monitor %1: %2")
+                              .arg(video->monitor.index)
+                              .arg(url.toLocalFile())
+                        : QStringLiteral("off"));
+    }
+    item->setNativeVideo(url);
+    item->setNativeVideoSettings(video ? video->settings
+                                       : WallpiperProtocol::VideoSettings{});
+    bool owner = video && std::find(audible.begin(), audible.end(),
+                                    video->url) == audible.end();
+    if (owner) {
+      audible.push_back(video->url);
+    }
+    item->setNativeAudioOwner(owner);
+  }
 }
 
 bool CaptureCoordinator::captureChannel(uint32_t channel, const QString &path,

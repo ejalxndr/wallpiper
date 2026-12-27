@@ -34,6 +34,12 @@ layer's search path, tracked renderer PIDs, etc.
 
 **DESCRIPTION**: Forces N scale factor on Wallpaper Engine's properties-panel process. Not auto-detected.
 
+## WALLPIPER_NATIVE_VIDEO
+**DEFAULT**: `1` (enabled where the portal supports it; currently KDE)
+
+**DESCRIPTION**: Play video wallpapers natively in the portal (GPU-decoded) and pause Wallpaper Engine
+while one is active. Set to `0` to let Wallpaper Engine play videos itself.
+
 ## WALLPIPER_TRAY_OPTS
 **DEFAULT**: native
 

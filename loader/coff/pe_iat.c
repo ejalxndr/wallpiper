@@ -72,6 +72,56 @@ FARPROC patch_iat(HMODULE image, const char *dll_name, const char *func_name,
   return NULL;
 }
 
+FARPROC patch_delay_iat(HMODULE image, const char *dll_name,
+                        const char *func_name, FARPROC replacement) {
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)image;
+  PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE *)image + dos->e_lfanew);
+  PIMAGE_DATA_DIRECTORY delay_dir =
+      &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+  if (!delay_dir->VirtualAddress) {
+    return NULL;
+  }
+
+  PIMAGE_DELAYLOAD_DESCRIPTOR desc =
+      (PIMAGE_DELAYLOAD_DESCRIPTOR)((BYTE *)image + delay_dir->VirtualAddress);
+  for (; desc->DllNameRVA; desc++) {
+    /* only the RVA-based form (every linker since VC7) */
+    if (!desc->Attributes.RvaBased ||
+        lstrcmpiA((const char *)((BYTE *)image + desc->DllNameRVA), dll_name) !=
+            0) {
+      continue;
+    }
+
+    PIMAGE_THUNK_DATA name_thunk =
+        (PIMAGE_THUNK_DATA)((BYTE *)image + desc->ImportNameTableRVA);
+    PIMAGE_THUNK_DATA iat_thunk =
+        (PIMAGE_THUNK_DATA)((BYTE *)image + desc->ImportAddressTableRVA);
+    for (; name_thunk->u1.AddressOfData; name_thunk++, iat_thunk++) {
+      if (IMAGE_SNAP_BY_ORDINAL(name_thunk->u1.Ordinal)) {
+        continue;
+      }
+      PIMAGE_IMPORT_BY_NAME import_by_name =
+          (PIMAGE_IMPORT_BY_NAME)((BYTE *)image + name_thunk->u1.AddressOfData);
+      if (!names_equal((const char *)import_by_name->Name, func_name)) {
+        continue;
+      }
+
+      FARPROC original = (FARPROC)(void *)iat_thunk->u1.Function;
+      DWORD old_protect;
+      if (!VirtualProtect(&iat_thunk->u1.Function, sizeof(void *),
+                          PAGE_READWRITE, &old_protect)) {
+        return NULL;
+      }
+      iat_thunk->u1.Function = (ULONGLONG)(ULONG_PTR)replacement;
+      VirtualProtect(&iat_thunk->u1.Function, sizeof(void *), old_protect,
+                     &old_protect);
+      return original;
+    }
+    return NULL;
+  }
+  return NULL;
+}
+
 int patch_iat_all_modules(const char *dll_name, const char *func_name,
                           FARPROC replacement, FARPROC *out_original) {
   HANDLE snap =

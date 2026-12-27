@@ -47,7 +47,9 @@ SRCS := \
 	spawn.c \
 	window_visibility.c \
 	ui_shadow.c \
-	taskbar_theme.c
+	taskbar_theme.c \
+	wallpaper_tracker.c \
+	video_audio.c
 
 .PHONY: build build-tcc clean clean-tcc
 
