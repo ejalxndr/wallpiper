@@ -34,6 +34,7 @@ PROTOCOL_LIB := $(TARGET_DIR)/libwallpiper-protocol.a
 
 SRCS := \
 	cleanup.c \
+	color_scheme.c \
 	commands.c \
 	config.c \
 	dwmapi_shim.c \
@@ -46,6 +47,7 @@ SRCS := \
 	signals.c \
 	tray_dbus.c \
 	tray_files.c \
+	tray_glyph.c \
 	vk_layer.c
 
 OBJS := $(addprefix $(OBJ_DIR)/,$(SRCS:.c=.o))

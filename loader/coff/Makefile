@@ -46,7 +46,8 @@ SRCS := \
 	waitobj.c \
 	spawn.c \
 	window_visibility.c \
-	ui_shadow.c
+	ui_shadow.c \
+	taskbar_theme.c
 
 .PHONY: build build-tcc clean clean-tcc
 
