@@ -422,6 +422,19 @@ static bool try_load_icon(const char *path, struct timespec *last_mtime,
   return true;
 }
 
+/* the shim writes the high resolution icon before the tray icon */
+static void icon_changed(wp_tray_icon_t *icon) {
+  static struct timespec hires_mtime = {0, -1};
+  char hires_path[1024];
+  wp_tray_icon_t hires;
+  if (wp_tray_hires_icon_path(hires_path, sizeof(hires_path)) &&
+      try_load_icon(hires_path, &hires_mtime, &hires)) {
+    wp_tray_state_on_hires_icon(&hires);
+    wp_tray_icon_release(&hires);
+  }
+  wp_tray_state_on_icon_changed(icon);
+}
+
 static void *icon_watcher_thread_main(void *arg) {
   (void)arg;
 
@@ -432,34 +445,37 @@ static void *icon_watcher_thread_main(void *arg) {
 
   struct timespec last_mtime = {0, -1};
 
-  wp_tray_icon_t icon;
-  if (try_load_icon(path, &last_mtime, &icon)) {
-    wp_tray_state_on_icon_changed(&icon);
-  }
-
   char dir[900];
   char filename[256];
   split_dir_filename(path, dir, sizeof(dir), filename, sizeof(filename));
 
+  /* watch before the first load: announcing an icon refreshes the menu,
+   * which can take seconds while Wallpaper Engine starts, and the icon it
+   * writes meanwhile must not be missed */
   int fd = inotify_init1(0);
+  if (fd >= 0 && inotify_add_watch(fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
+    printf("tray: inotify_add_watch failed for %s, polling for icon updates\n",
+           dir);
+    close(fd);
+    fd = -1;
+  } else if (fd < 0) {
+    printf("tray: inotify_init1 failed, polling for icon updates\n");
+  }
+
+  wp_tray_icon_t icon;
+  if (try_load_icon(path, &last_mtime, &icon)) {
+    icon_changed(&icon);
+  }
+
   if (fd < 0) {
-    printf("tray: inotify_init1 failed, falling back to polling for icon "
-           "updates\n");
     for (;;) {
       struct timespec ts = {.tv_sec = 0, .tv_nsec = 300000000L};
       nanosleep(&ts, NULL);
       wp_tray_icon_t polled_icon;
       if (try_load_icon(path, &last_mtime, &polled_icon)) {
-        wp_tray_state_on_icon_changed(&polled_icon);
+        icon_changed(&polled_icon);
       }
     }
-  }
-
-  if (inotify_add_watch(fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
-    printf("tray: inotify_add_watch failed for %s, icon updates disabled\n",
-           dir);
-    close(fd);
-    return NULL;
   }
 
   char buf[4096];
@@ -474,7 +490,7 @@ static void *icon_watcher_thread_main(void *arg) {
 
     wp_tray_icon_t new_icon;
     if (try_load_icon(path, &last_mtime, &new_icon)) {
-      wp_tray_state_on_icon_changed(&new_icon);
+      icon_changed(&new_icon);
     }
   }
 
