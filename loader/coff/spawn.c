@@ -22,10 +22,10 @@
  */
 
 #include "spawn.h"
-#include "pe_iat.h"
-#include "util.h"
 #include "imports.h"
 #include "libc.h"
+#include "pe_iat.h"
+#include "util.h"
 
 typedef BOOL(WINAPI *CreateProcessA_t)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES,
                                        LPSECURITY_ATTRIBUTES, BOOL, DWORD,
@@ -39,24 +39,89 @@ typedef BOOL(WINAPI *CreateProcessW_t)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES,
 static CreateProcessA_t real_CreateProcessA;
 static CreateProcessW_t real_CreateProcessW;
 
+/*
+ * Extra switches for Wallpaper Engine's CEF UI (wallpaperui.exe):
+ *
+ * --no-sandbox: Chromium's sandbox broker calls
+ *   USERENV!DeriveAppContainerSidFromAppContainerName (delay-loaded) when it
+ *   launches certain child processes. Wine doesn't implement it, so the
+ *   delay-load helper raises 0xC06D007F and the whole UI crashes a few
+ *   minutes in. Without the sandbox, that path is never taken.
+ *
+ * --force-device-scale-factor: from WALLPIPER_WE_UI_SCALE_FACTOR.
+ *
+ * Returns a malloc'd command line, or NULL if nothing needs adding. Built on
+ * the heap because WE passes a long -monitormap JSON and wsprintf would
+ * silently truncate at 1024 characters.
+ */
+#define WP_UI_SWITCHES_MAX 96
+
+static size_t ui_switches(BOOL has_no_sandbox, char out[WP_UI_SWITCHES_MAX]) {
+  size_t n = 0;
+  out[0] = '\0';
+
+  char scale[32];
+  DWORD scale_len = GetEnvironmentVariableA("WALLPIPER_WE_UI_SCALE_FACTOR",
+                                            scale, sizeof(scale));
+  if (scale_len > 0 && scale_len < sizeof(scale)) {
+    n += (size_t)wsprintfA(out + n, " --force-device-scale-factor=%s", scale);
+  }
+  if (!has_no_sandbox) {
+    n += (size_t)wsprintfA(out + n, " --no-sandbox");
+  }
+  return n;
+}
+
+static LPSTR build_ui_cmdline_a(LPCSTR orig) {
+  char extra[WP_UI_SWITCHES_MAX];
+  size_t extra_len = ui_switches(ansi_contains_ci(orig, "--no-sandbox"), extra);
+  if (extra_len == 0) {
+    return NULL;
+  }
+  size_t len = (size_t)lstrlenA(orig);
+  char *buf = (char *)malloc(len + extra_len + 1);
+  if (!buf) {
+    return NULL;
+  }
+  memcpy(buf, orig, len);
+  memcpy(buf + len, extra, extra_len + 1);
+  return buf;
+}
+
+static LPWSTR build_ui_cmdline_w(LPCWSTR orig) {
+  char extra[WP_UI_SWITCHES_MAX];
+  size_t extra_len =
+      ui_switches(wide_contains_ci(orig, L"--no-sandbox"), extra);
+  if (extra_len == 0) {
+    return NULL;
+  }
+  size_t len = (size_t)lstrlenW(orig);
+  WCHAR *buf = (WCHAR *)malloc((len + extra_len + 1) * sizeof(WCHAR));
+  if (!buf) {
+    return NULL;
+  }
+  memcpy(buf, orig, len * sizeof(WCHAR));
+  /* switches are plain ASCII */
+  for (size_t i = 0; i <= extra_len; i++) {
+    buf[len + i] = (WCHAR)(unsigned char)extra[i];
+  }
+  return buf;
+}
+
 static BOOL WINAPI fake_CreateProcessA(
     LPCSTR lpApplicationName, LPSTR lpCommandLine,
     LPSECURITY_ATTRIBUTES lpProcessAttributes,
     LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles,
     DWORD dwCreationFlags, LPVOID lpEnvironment, LPCSTR lpCurrentDirectory,
     LPSTARTUPINFOA lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
-  char patched_cmdline[1024];
+  char *patched_cmdline = NULL;
   BOOL is_wallpaperui =
       (lpApplicationName &&
        ansi_contains_ci(lpApplicationName, "wallpaperui.exe")) ||
       (lpCommandLine && ansi_contains_ci(lpCommandLine, "wallpaperui.exe"));
   if (is_wallpaperui && lpCommandLine) {
-    char scale[32];
-    DWORD scale_len = GetEnvironmentVariableA("WALLPIPER_WE_UI_SCALE_FACTOR",
-                                              scale, sizeof(scale));
-    if (scale_len > 0 && scale_len < sizeof(scale)) {
-      wsprintfA(patched_cmdline, "%s --force-device-scale-factor=%s",
-                lpCommandLine, scale);
+    patched_cmdline = build_ui_cmdline_a(lpCommandLine);
+    if (patched_cmdline) {
       lpCommandLine = patched_cmdline;
     }
   }
@@ -70,7 +135,7 @@ static BOOL WINAPI fake_CreateProcessA(
                 : FALSE;
   DWORD err = ok ? 0 : GetLastError();
 
-  char logbuf[768];
+  char logbuf[1024];
   wsprintfA(
       logbuf,
       "fake_CreateProcessA: app=%s cmdline=%s cwd=%s -> ok=%d err=%lu pid=%lu",
@@ -80,6 +145,7 @@ static BOOL WINAPI fake_CreateProcessA(
       (unsigned long)err,
       ok ? (unsigned long)lpProcessInformation->dwProcessId : 0);
   spawn_dump_log(logbuf);
+  free(patched_cmdline);
 
   return ok;
 }
@@ -90,18 +156,14 @@ static BOOL WINAPI fake_CreateProcessW(
     LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles,
     DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory,
     LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation) {
-  WCHAR patched_cmdline[1024];
+  WCHAR *patched_cmdline = NULL;
   BOOL is_wallpaperui =
       (lpApplicationName &&
        wide_contains_ci(lpApplicationName, L"wallpaperui.exe")) ||
       (lpCommandLine && wide_contains_ci(lpCommandLine, L"wallpaperui.exe"));
   if (is_wallpaperui && lpCommandLine) {
-    char scale[32];
-    DWORD scale_len = GetEnvironmentVariableA("WALLPIPER_WE_UI_SCALE_FACTOR",
-                                              scale, sizeof(scale));
-    if (scale_len > 0 && scale_len < sizeof(scale)) {
-      wsprintfW(patched_cmdline, L"%s --force-device-scale-factor=%hs",
-                lpCommandLine, scale);
+    patched_cmdline = build_ui_cmdline_w(lpCommandLine);
+    if (patched_cmdline) {
       lpCommandLine = patched_cmdline;
     }
   }
@@ -131,7 +193,7 @@ static BOOL WINAPI fake_CreateProcessW(
     WideCharToMultiByte(CP_ACP, 0, lpCurrentDirectory, -1, cwd_buf,
                         sizeof(cwd_buf), NULL, NULL);
 
-  char logbuf[768];
+  char logbuf[1024];
   wsprintfA(
       logbuf,
       "fake_CreateProcessW: app=%s cmdline=%s cwd=%s -> ok=%d err=%lu pid=%lu",
@@ -139,6 +201,7 @@ static BOOL WINAPI fake_CreateProcessW(
       cwd_buf[0] ? cwd_buf : "(null)", ok, (unsigned long)err,
       ok ? (unsigned long)lpProcessInformation->dwProcessId : 0);
   spawn_dump_log(logbuf);
+  free(patched_cmdline);
 
   return ok;
 }
