@@ -97,6 +97,7 @@ public:
   void setNativeVideo(const QUrl &url);
   void setNativeVideoSettings(const WallpiperProtocol::VideoSettings &settings);
   void setNativeAudioOwner(bool owner);
+  Q_INVOKABLE void setNativeVideoSupported(bool supported);
 
   std::shared_ptr<CaptureCompletion> beginCapture(const QString &path);
 

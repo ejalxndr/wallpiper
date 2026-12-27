@@ -50,8 +50,9 @@ public:
   using RenderNodeProvider =
       std::function<std::optional<std::pair<uint32_t, uint32_t>>()>;
   /* monitor null: every monitor; empty path: stop native playback */
-  using VideoHandler = std::function<void(
-      const WallpiperProtocol::VideoMonitor *monitor, const QString &path)>;
+  using VideoHandler =
+      std::function<bool(const WallpiperProtocol::VideoMonitor *monitor,
+                         const QString &path, QString &err)>;
   using VideoSettingsHandler =
       std::function<void(const WallpiperProtocol::VideoSettingsRequest &)>;
 

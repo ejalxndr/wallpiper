@@ -354,6 +354,10 @@ void WallpaperCaptureItem::setNativeVideo(const QUrl &url) {
   emit nativeVideoChanged();
 }
 
+void WallpaperCaptureItem::setNativeVideoSupported(bool supported) {
+  CaptureCoordinator::instance()->setNativeVideoSupported(supported);
+}
+
 void WallpaperCaptureItem::setNativeVideoSettings(
     const WallpiperProtocol::VideoSettings &settings) {
   m_videoSettings = settings;
