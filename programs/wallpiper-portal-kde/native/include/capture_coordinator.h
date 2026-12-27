@@ -97,6 +97,8 @@ private:
     int syncFd = -1;
   };
 
+  bool positionTaken(const PendingBuf &buf) const;
+
   std::vector<WallpaperCaptureItem *> m_items;
   std::unordered_map<uint32_t, WallpaperCaptureItem *> m_channelItems;
   WallpaperCaptureItem *m_primaryItem = nullptr;

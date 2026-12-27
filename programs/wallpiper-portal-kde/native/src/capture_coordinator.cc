@@ -442,6 +442,23 @@ void CaptureCoordinator::retryPendingBufs() {
   restoreChannelsFromKnownBufs();
 }
 
+bool CaptureCoordinator::positionTaken(const PendingBuf &buf) const {
+  if (!buf.hasGeometry) {
+    return false;
+  }
+  WallpaperCaptureItem *item = itemAtPosition(buf.geomX, buf.geomY);
+  if (!item) {
+    return false;
+  }
+  return std::any_of(
+      m_knownBufs.begin(), m_knownBufs.end(), [&](const auto &entry) {
+        const PendingBuf &other = entry.second;
+        return channelItem(entry.first / kCaptureSlotCount) == item &&
+               other.hasGeometry && other.geomX == buf.geomX &&
+               other.geomY == buf.geomY;
+      });
+}
+
 void CaptureCoordinator::restoreChannelsFromKnownBufs() {
   constexpr qint64 kLiveChannelMs = 2000;
   qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -460,7 +477,7 @@ void CaptureCoordinator::restoreChannelsFromKnownBufs() {
     for (const auto &[pendingSlot, unused] : m_pendingBufs) {
       pending = pending || pendingSlot / kCaptureSlotCount == channel;
     }
-    if (pending) {
+    if (pending || positionTaken(known)) {
       continue;
     }
     WallpaperCaptureItem *item =
