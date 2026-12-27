@@ -229,7 +229,14 @@ bool wp_recv_capture_event(int sock_fd, wp_capture_event_t *out) {
 
 struct wp_capture_link {
   int sock;
+  /* bumped on every (re)connection: a new connection may reach a new portal
+   * that hasn't seen any buffers */
+  uint64_t generation;
 };
+
+uint64_t wp_capture_link_generation(const wp_capture_link_t *link) {
+  return link ? link->generation : 0;
+}
 
 wp_capture_link_t *wp_capture_link_create(void) {
   wp_capture_link_t *link = calloc(1, sizeof(wp_capture_link_t));
@@ -272,6 +279,7 @@ static bool ensure_connected(wp_capture_link_t *link) {
   }
 
   link->sock = sock;
+  link->generation++;
   return true;
 }
 
@@ -326,8 +334,8 @@ bool wp_capture_link_send_buf(wp_capture_link_t *link, uint32_t slot,
   char header[160];
   if (has_geometry) {
     snprintf(header, sizeof(header), "BUF %u %u %u %u %u %llu %d %d\n", slot,
-             width, height, format_raw, stride,
-             (unsigned long long)modifier, geom_x, geom_y);
+             width, height, format_raw, stride, (unsigned long long)modifier,
+             geom_x, geom_y);
   } else {
     snprintf(header, sizeof(header), "BUF %u %u %u %u %u %llu\n", slot, width,
              height, format_raw, stride, (unsigned long long)modifier);
