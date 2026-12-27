@@ -53,6 +53,8 @@ typedef struct {
   VkSemaphore ready_semaphore;
   wp_slot_ownership_t ownership;
   bool buf_sent;
+  /* capture link generation the BUF was sent on; resent on a new one */
+  uint64_t buf_generation;
   uint32_t stride;
   uint64_t modifier;
 } wp_capture_slot_t;

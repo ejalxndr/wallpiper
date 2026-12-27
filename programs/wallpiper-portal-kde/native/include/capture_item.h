@@ -148,6 +148,8 @@ private:
 
   void destroySlot(quint32 slot);
   void destroyAllSlots();
+  /* drops buffers and frames not imported yet, closing their fds */
+  void dropPendingImports();
   bool reimportSlot(quint32 slot);
   void replacePendingSource(std::optional<PendingSource> next);
   void requestUpdate();
