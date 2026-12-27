@@ -678,7 +678,7 @@ bool wp_send_ctl_video_play(const char *portal_name,
   if (!valid_monitor(monitor) || !path || strchr(path, '\n')) {
     return false;
   }
-  char line[WP_CTL_CAPTURE_PATH_MAX + 64];
+  char line[WP_CTL_VIDEO_PATH_MAX + 64];
   int n = snprintf(line, sizeof(line), "VIDEO %d %d %d %s\n", monitor->index,
                    monitor->col, monitor->row, path);
   if (n <= 0 || (size_t)n >= sizeof(line)) {
