@@ -115,7 +115,7 @@ void CtlListener::run() {
 }
 
 void CtlListener::handleConnection(int clientFd) {
-  constexpr size_t kMaxLine = 512;
+  constexpr size_t kMaxLine = 1088;
   std::string line;
   char ch = '\0';
   bool overflowed = false;

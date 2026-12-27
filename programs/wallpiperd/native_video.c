@@ -43,6 +43,7 @@
 
 #include "cJSON.h"
 #include "wallpiper/ctl_protocol.h"
+#include "wallpiper/protocol.h"
 #include "wallpiper/steam_paths.h"
 
 #define WP_NATIVE_VIDEO_POLL_MS 500
@@ -528,29 +529,62 @@ static void we_control(const char *command) {
   kill(pid, SIGKILL);
 }
 
-/* false if the portal rejected the request as unrecognized (no native
- * video support); transient failures return true */
-static bool portal_accepted(bool sent, const wp_ctl_response_t *resp,
-                            bool *ok) {
-  *ok = sent && resp->tag == WP_CTL_RESPONSE_OK;
-  if (sent && resp->tag == WP_CTL_RESPONSE_ERR) {
-    printf("native video: portal declined (%s)\n", resp->err);
-    return strstr(resp->err, "unrecognized") == NULL;
+typedef enum {
+  WP_PORTAL_ACCEPTED,
+  WP_PORTAL_REJECTED,
+  WP_PORTAL_UNREACHABLE,
+  WP_PORTAL_UNSUPPORTED,
+} portal_result_t;
+
+static portal_result_t portal_result(bool sent, const wp_ctl_response_t *resp) {
+  if (!sent) {
+    return WP_PORTAL_UNREACHABLE;
   }
+  if (resp->tag != WP_CTL_RESPONSE_ERR) {
+    return WP_PORTAL_ACCEPTED;
+  }
+  if (strstr(resp->err, "not ready")) {
+    return WP_PORTAL_UNREACHABLE;
+  }
+  printf("native video: portal declined (%s)\n", resp->err);
+  if (strstr(resp->err, "unrecognized")) {
+    return WP_PORTAL_UNSUPPORTED;
+  }
+  return WP_PORTAL_REJECTED;
+}
+
+typedef struct {
+  dev_t dev;
+  ino_t ino;
+  struct timespec ctime;
+} portal_id_t;
+
+static bool read_portal_id(const char *portal, portal_id_t *out) {
+  char path[256];
+  struct stat st;
+  if (!wp_ctl_socket_path(portal, path, sizeof(path)) || stat(path, &st) != 0) {
+    return false;
+  }
+  out->dev = st.st_dev;
+  out->ino = st.st_ino;
+  out->ctime = st.st_ctim;
   return true;
 }
 
-/* brings the portal from `current` to `desired`; false if the portal
- * doesn't support native video */
-static bool apply(const char *portal, const desired_t *current,
-                  const desired_t *desired, desired_t *applied) {
+static bool same_portal(const portal_id_t *a, const portal_id_t *b) {
+  return a->dev == b->dev && a->ino == b->ino &&
+         a->ctime.tv_sec == b->ctime.tv_sec &&
+         a->ctime.tv_nsec == b->ctime.tv_nsec;
+}
+
+static portal_result_t apply(const char *portal, desired_t *current,
+                             const desired_t *desired) {
   wp_ctl_response_t resp;
-  bool ok;
-  *applied = *current;
+  portal_result_t overall = WP_PORTAL_ACCEPTED;
 
   /* monitors that stopped showing a video */
   for (int i = 0; i < current->count; i++) {
-    const monitor_state_t *was = &current->monitors[i];
+    monitor_state_t *was = &current->monitors[i];
     const monitor_state_t *now = find_monitor(desired, was->monitor.index);
     if (!was->video[0] ||
         (now && now->video[0] &&
@@ -559,45 +593,58 @@ static bool apply(const char *portal, const desired_t *current,
     }
     printf("native video: monitor %d off\n", was->monitor.index);
     bool sent = wp_send_ctl_video_off(portal, &was->monitor, &resp);
-    if (!portal_accepted(sent, &resp, &ok)) {
-      return false;
+    portal_result_t result = portal_result(sent, &resp);
+    if (result == WP_PORTAL_UNREACHABLE || result == WP_PORTAL_UNSUPPORTED) {
+      return result;
     }
+    was->video[0] = '\0';
   }
 
-  for (int i = 0; i < desired->count; i++) {
-    const monitor_state_t *now = &desired->monitors[i];
+  static desired_t applied;
+  applied = *desired;
+  for (int i = 0; i < applied.count; i++) {
+    monitor_state_t *now = &applied.monitors[i];
     const monitor_state_t *was = find_monitor(current, now->monitor.index);
     if (!now->video[0]) {
       continue;
     }
-    bool same_monitor =
-        was && memcmp(&now->monitor, &was->monitor, sizeof(now->monitor)) == 0;
-    if (!same_monitor || strcmp(now->video, was->video) != 0) {
+    portal_result_t result = WP_PORTAL_ACCEPTED;
+    bool same_video =
+        was && memcmp(&now->monitor, &was->monitor, sizeof(now->monitor)) == 0 &&
+        strcmp(now->video, was->video) == 0;
+    if (!same_video) {
       printf("native video: monitor %d (cell %d,%d) playing %s\n",
              now->monitor.index, now->monitor.col, now->monitor.row,
              now->video);
       bool sent =
           wp_send_ctl_video_play(portal, &now->monitor, now->video, &resp);
-      if (!portal_accepted(sent, &resp, &ok)) {
-        return false;
-      }
-      was = NULL; /* settings must follow a new video */
+      result = portal_result(sent, &resp);
     }
-    if (!was ||
-        memcmp(&now->settings, &was->settings, sizeof(now->settings)) != 0) {
+    if (result == WP_PORTAL_ACCEPTED &&
+        (!same_video ||
+         memcmp(&now->settings, &was->settings, sizeof(now->settings)) != 0)) {
       bool sent = wp_send_ctl_video_settings(portal, &now->monitor,
                                              &now->settings, &resp);
-      if (!portal_accepted(sent, &resp, &ok)) {
-        return false;
+      result = portal_result(sent, &resp);
+      if (result == WP_PORTAL_ACCEPTED) {
+        printf("native video: monitor %d volume %d, fullscreen=%s "
+               "maximized=%s focus=%s\n",
+               now->monitor.index, now->settings.volume,
+               now->settings.fullscreen, now->settings.maximized,
+               now->settings.focus);
       }
-      printf("native video: monitor %d volume %d, fullscreen=%s maximized=%s "
-             "focus=%s\n",
-             now->monitor.index, now->settings.volume, now->settings.fullscreen,
-             now->settings.maximized, now->settings.focus);
+    }
+    if (result == WP_PORTAL_UNREACHABLE || result == WP_PORTAL_UNSUPPORTED) {
+      return result;
+    }
+    if (result == WP_PORTAL_REJECTED) {
+      wp_send_ctl_video_off(portal, &now->monitor, &resp);
+      now->video[0] = '\0';
+      overall = WP_PORTAL_REJECTED;
     }
   }
-  *applied = *desired;
-  return true;
+  *current = applied;
+  return overall;
 }
 
 static void *watch_main(void *arg) {
@@ -609,10 +656,11 @@ static void *watch_main(void *arg) {
   pthread_mutex_unlock(&g_mutex);
 
   /* reset leftovers from a previous daemon that died without cleanup */
+  portal_id_t portal_id = {0};
+  read_portal_id(portal, &portal_id);
   wp_ctl_response_t resp;
-  bool ok;
   bool sent = wp_send_ctl_video_off(portal, NULL, &resp);
-  if (!portal_accepted(sent, &resp, &ok)) {
+  if (portal_result(sent, &resp) == WP_PORTAL_UNSUPPORTED) {
     printf("native video: not supported by the %s portal, disabled\n", portal);
     return NULL;
   }
@@ -625,6 +673,8 @@ static void *watch_main(void *arg) {
   bool pending = true; /* re-evaluate on the next poll */
   unsigned long open_videos_sig = 0;
   int pending_polls = 0;
+  int retry_wait = 0;
+  int retry_gap = 1;
   bool we_paused = false;
 
   long ticks_per_sec = sysconf(_SC_CLK_TCK);
@@ -643,6 +693,15 @@ static void *watch_main(void *arg) {
       continue;
     }
 
+    portal_id_t id;
+    if (read_portal_id(portal, &id) && !same_portal(&id, &portal_id)) {
+      printf("native video: portal restarted, sending it the videos again\n");
+      portal_id = id;
+      current.count = 0;
+      pending = true;
+      retry_wait = 0;
+      retry_gap = 1;
+    }
     if (refresh_report(&report)) {
       pending = true;
       pending_polls = 0;
@@ -678,14 +737,18 @@ static void *watch_main(void *arg) {
       }
     }
 
-    if (pending) {
+    if (retry_wait > 0) {
+      retry_wait--;
+    }
+    if (pending && retry_wait == 0) {
       /* config.json is written a little after a wallpaper loads; keep
        * re-reading it until it reflects the reported one */
       bool settled = compute_desired(&report, &files, &desired);
       if (settled || ++pending_polls > 60) {
         pending = false;
         pending_polls = 0;
-        if (!apply(portal, &current, &desired, &current)) {
+        portal_result_t result = apply(portal, &current, &desired);
+        if (result == WP_PORTAL_UNSUPPORTED) {
           printf("native video: not supported by the %s portal, disabled\n",
                  portal);
           set_native_video_flag(false);
@@ -694,9 +757,18 @@ static void *watch_main(void *arg) {
           }
           return NULL;
         }
+        if (result == WP_PORTAL_UNREACHABLE) {
+          pending = true;
+          retry_wait = retry_gap;
+          retry_gap = retry_gap < 16 ? retry_gap * 2 : 16;
+          continue;
+        }
+        retry_gap = 1;
+        bool playing = any_video(&current);
         pthread_mutex_lock(&g_mutex);
-        g_portal_playing = any_video(&current);
+        g_portal_playing = playing;
         pthread_mutex_unlock(&g_mutex);
+        set_native_video_flag(playing || result != WP_PORTAL_REJECTED);
 
         /* Wallpaper Engine is only paused while every monitor shows a video
          * (played natively); otherwise it still has wallpapers to render */

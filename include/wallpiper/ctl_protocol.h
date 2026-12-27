@@ -41,6 +41,7 @@ typedef enum {
 } wp_ctl_request_t;
 
 #define WP_CTL_CAPTURE_PATH_MAX 480
+#define WP_CTL_VIDEO_PATH_MAX 1024
 
 typedef enum {
   WP_CTL_RESPONSE_OK,
