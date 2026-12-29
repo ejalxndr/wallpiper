@@ -163,8 +163,7 @@ void CtlListener::handleConnection(int clientFd) {
         WallpiperProtocol::CtlResponseErr{"cursor position unavailable"};
     if (m_cursorPosProvider) {
       if (auto pos = m_cursorPosProvider()) {
-        response =
-            WallpiperProtocol::CtlResponseCursorPos{pos->first, pos->second};
+        response = *pos;
       }
     }
     writeResponse(response);

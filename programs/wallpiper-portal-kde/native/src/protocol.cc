@@ -506,6 +506,15 @@ std::string encodeCtlResponse(const CtlResponse &response) {
            "\n";
   }
   if (const auto *cursor = std::get_if<CtlResponseCursorPos>(&response)) {
+    if (cursor->hasMonitor) {
+      return "CURSOR_POS " + std::to_string(cursor->x) + " " +
+             std::to_string(cursor->y) + " " + std::to_string(cursor->normX) +
+             " " + std::to_string(cursor->normY) + " " +
+             std::to_string(cursor->monitorCx) + " " +
+             std::to_string(cursor->monitorCy) + " " +
+             std::to_string(cursor->physWidth) + " " +
+             std::to_string(cursor->physHeight) + "\n";
+    }
     return "CURSOR_POS " + std::to_string(cursor->x) + " " +
            std::to_string(cursor->y) + "\n";
   }

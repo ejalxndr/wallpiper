@@ -33,10 +33,25 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define CURSOR_POLL_INTERVAL_US 16000
+#define CURSOR_POLL_INTERVAL_US 8000
 
 #define TARGET_PROCESS_WAIT_ATTEMPTS 50
 #define TARGET_PROCESS_WAIT_INTERVAL_US 100000
+
+#define WP_CURSOR_IPC_MAGIC 0x57504332u
+
+typedef struct {
+  uint32_t magic;
+  int32_t x;
+  int32_t y;
+  uint32_t has_monitor;
+  int32_t u_fp;
+  int32_t v_fp;
+  int32_t scx_fp;
+  int32_t scy_fp;
+  int32_t phys_w;
+  int32_t phys_h;
+} wp_cursor_ipc_t;
 
 static const char *const target_process_names[] = {"wallpaper64.exe"};
 static const char *const target_cmdline_markers[] = {"webwallpaper64.exe"};
@@ -50,7 +65,7 @@ static bool ctl_socket_path(char *out, size_t out_len) {
   return n > 0 && (size_t)n < out_len;
 }
 
-static bool query_cursor_pos(int *x, int *y) {
+static bool query_cursor_pos(wp_cursor_ipc_t *out) {
   char path[256];
   if (!ctl_socket_path(path, sizeof(path))) {
     return false;
@@ -81,7 +96,7 @@ static bool query_cursor_pos(int *x, int *y) {
     return false;
   }
 
-  char buf[64];
+  char buf[128];
   size_t total = 0;
   while (total < sizeof(buf) - 1) {
     ssize_t n = read(sock, buf + total, sizeof(buf) - 1 - total);
@@ -93,7 +108,21 @@ static bool query_cursor_pos(int *x, int *y) {
   close(sock);
   buf[total] = '\0';
 
-  return sscanf(buf, "CURSOR_POS %d %d", x, y) == 2;
+  memset(out, 0, sizeof(*out));
+  int matched = sscanf(buf, "CURSOR_POS %d %d %d %d %d %d %d %d", &out->x,
+                       &out->y, &out->u_fp, &out->v_fp, &out->scx_fp,
+                       &out->scy_fp, &out->phys_w, &out->phys_h);
+  if (matched >= 8) {
+    out->magic = WP_CURSOR_IPC_MAGIC;
+    out->has_monitor = 1;
+    return true;
+  }
+  if (matched >= 2) {
+    out->magic = WP_CURSOR_IPC_MAGIC;
+    out->has_monitor = 0;
+    return true;
+  }
+  return false;
 }
 
 static int open_output_file(void) {
@@ -184,10 +213,10 @@ static void *cursor_forward_thread(void *arg) {
   }
 
   for (;;) {
-    int x, y;
-    if (query_cursor_pos(&x, &y)) {
-      int32_t payload[2] = {(int32_t)x, (int32_t)y};
-      if (pwrite(fd, payload, sizeof(payload), 0) != (ssize_t)sizeof(payload)) {
+    wp_cursor_ipc_t payload;
+    if (query_cursor_pos(&payload)) {
+      if (pwrite(fd, &payload, sizeof(payload), 0) !=
+          (ssize_t)sizeof(payload)) {
         wp_log("cursor forward: pwrite failed");
       }
     }
