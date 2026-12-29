@@ -48,6 +48,12 @@ static volatile LONG g_active_waits_lock;
 
 typedef BOOL(WINAPI *TerminateProcess_t)(HANDLE, UINT);
 static TerminateProcess_t real_TerminateProcess;
+typedef DWORD(WINAPI *WaitForSingleObject_t)(HANDLE, DWORD);
+static WaitForSingleObject_t real_WaitForSingleObject;
+
+#define WP_QS_SENDMESSAGE 0x0040
+#define WP_PM_NOREMOVE 0x0000
+#define WP_PM_QS_SENDMESSAGE (WP_QS_SENDMESSAGE << 16)
 
 static void active_waits_lock(void) {
   while (InterlockedCompareExchange(&g_active_waits_lock, 1, 0) != 0) {
@@ -79,6 +85,22 @@ static void active_waits_remove(wp_wait_object_t *w) {
     }
   }
   active_waits_unlock();
+}
+
+static BOOL active_waits_has_target(HANDLE h) {
+  if (!h || h == INVALID_HANDLE_VALUE) {
+    return FALSE;
+  }
+  BOOL found = FALSE;
+  active_waits_lock();
+  for (int i = 0; i < WP_MAX_ACTIVE_WAITS; i++) {
+    if (g_active_waits[i] && g_active_waits[i]->target == h) {
+      found = TRUE;
+      break;
+    }
+  }
+  active_waits_unlock();
+  return found;
 }
 
 static void signal_completion_event(wp_wait_object_t *w) {
@@ -282,6 +304,46 @@ static BOOL WINAPI fake_TerminateProcess(HANDLE hProcess, UINT uExitCode) {
   return ok;
 }
 
+/*
+ * When Wallpaper Engine stops webwallpaper64.exe it sends an IPC shutdown
+ * message and blocks on WaitForSingleObject(hProcess, 3000) on the UI thread.
+ * During teardown webwallpaper64.exe calls SetParent(browserHwnd, NULL) on its
+ * child of WE's -parenthwnd, which under Wine sends a synchronous cross-process
+ * message back to WE's UI thread. Pumping only incoming sent messages
+ * (QS_SENDMESSAGE + PM_NOREMOVE, never posted messages) lets webwallpaper64.exe
+ * detach and exit cleanly in ~150 ms instead of stalling for the full 3 s
+ * timeout and getting killed via TerminateProcess.
+ */
+static DWORD WINAPI fake_WaitForSingleObject(HANDLE hHandle,
+                                             DWORD dwMilliseconds) {
+  if (dwMilliseconds == 0 || !active_waits_has_target(hHandle)) {
+    return real_WaitForSingleObject
+               ? real_WaitForSingleObject(hHandle, dwMilliseconds)
+               : WAIT_FAILED;
+  }
+
+  DWORD start = GetTickCount();
+  for (;;) {
+    DWORD remaining = dwMilliseconds;
+    if (dwMilliseconds != INFINITE) {
+      DWORD elapsed = GetTickCount() - start;
+      if (elapsed >= dwMilliseconds) {
+        return WAIT_TIMEOUT;
+      }
+      remaining = dwMilliseconds - elapsed;
+    }
+
+    DWORD res = MsgWaitForMultipleObjects(1, &hHandle, FALSE, remaining,
+                                          WP_QS_SENDMESSAGE);
+    if (res == WAIT_OBJECT_0 + 1) {
+      MSG msg;
+      PeekMessageW(&msg, NULL, 0, 0, WP_PM_NOREMOVE | WP_PM_QS_SENDMESSAGE);
+      continue;
+    }
+    return res;
+  }
+}
+
 void install_wait_hooks(void) {
   FARPROC orig_register = patch_iat(GetModuleHandleW(NULL), "KERNEL32.dll",
                                     "RegisterWaitForSingleObject",
@@ -312,4 +374,13 @@ void install_wait_hooks(void) {
   debug_log(orig_terminate
                 ? "install_wait_hooks: patch_iat TerminateProcess OK"
                 : "install_wait_hooks: patch_iat TerminateProcess NOT FOUND");
+
+  FARPROC orig_wait =
+      patch_iat(GetModuleHandleW(NULL), "KERNEL32.dll", "WaitForSingleObject",
+                (FARPROC)fake_WaitForSingleObject);
+  real_WaitForSingleObject = (WaitForSingleObject_t)(void *)orig_wait;
+  debug_log(
+      orig_wait
+          ? "install_wait_hooks: patch_iat WaitForSingleObject OK"
+          : "install_wait_hooks: patch_iat WaitForSingleObject NOT FOUND");
 }
