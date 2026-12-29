@@ -33,13 +33,17 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define CURSOR_POLL_INTERVAL_US 16000
+#define CURSOR_POLL_INTERVAL_US 8000
 
 #define TARGET_PROCESS_WAIT_ATTEMPTS 50
 #define TARGET_PROCESS_WAIT_INTERVAL_US 100000
 
+/*
+ * Only wallpaper64.exe reads the cursor file (loader/coff/cursor.c), which
+ * also forwards the cursor into web wallpapers, so webwallpaper64.exe and its
+ * Chromium subprocesses must not each poll the portal for it.
+ */
 static const char *const target_process_names[] = {"wallpaper64.exe"};
-static const char *const target_cmdline_markers[] = {"webwallpaper64.exe"};
 
 static bool ctl_socket_path(char *out, size_t out_len) {
   const char *path = getenv("WALLPIPER_PORTAL_CTL_SOCKET");
@@ -135,25 +139,6 @@ bool interpose_is_target_process(void) {
       if (strcmp(comm, target_process_names[i]) == 0) {
         result = true;
         break;
-      }
-    }
-  }
-
-  if (!result) {
-    FILE *cf = fopen("/proc/self/cmdline", "r");
-    if (cf) {
-      char buf[4096];
-      size_t n = fread(buf, 1, sizeof(buf), cf);
-      fclose(cf);
-      for (size_t i = 0; i < sizeof(target_cmdline_markers) /
-                                 sizeof(target_cmdline_markers[0]);
-           i++) {
-        size_t marker_len = strlen(target_cmdline_markers[i]);
-        if (marker_len > 0 && n >= marker_len &&
-            memmem(buf, n, target_cmdline_markers[i], marker_len) != NULL) {
-          result = true;
-          break;
-        }
       }
     }
   }
