@@ -63,6 +63,10 @@ void CtlListener::setCursorPosProvider(CursorPosProvider provider) {
   m_cursorPosProvider = std::move(provider);
 }
 
+void CtlListener::setCursorButtonsProvider(CursorButtonsProvider provider) {
+  m_cursorButtonsProvider = std::move(provider);
+}
+
 void CtlListener::setGeometryProvider(GeometryProvider provider) {
   m_geometryProvider = std::move(provider);
 }
@@ -171,6 +175,18 @@ void CtlListener::handleConnection(int clientFd) {
     return;
   }
 
+  if (*request == WallpiperProtocol::CtlRequest::CursorButtons) {
+    WallpiperProtocol::CtlResponse response =
+        WallpiperProtocol::CtlResponseErr{"cursor buttons unavailable"};
+    if (m_cursorButtonsProvider) {
+      if (auto btns = m_cursorButtonsProvider()) {
+        response = *btns;
+      }
+    }
+    writeResponse(response);
+    return;
+  }
+
   WallpiperProtocol::CtlResponse response =
       WallpiperProtocol::CtlResponseErr{"listener shutting down"};
   switch (*request) {
@@ -202,6 +218,7 @@ void CtlListener::handleConnection(int clientFd) {
     }
     break;
   case WallpiperProtocol::CtlRequest::CursorPos:
+  case WallpiperProtocol::CtlRequest::CursorButtons:
     break;
   case WallpiperProtocol::CtlRequest::Ping:
     response = WallpiperProtocol::CtlResponseOk{};

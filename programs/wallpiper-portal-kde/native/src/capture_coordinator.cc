@@ -31,7 +31,9 @@
 #include <QCursor>
 #include <QDateTime>
 #include <QDebug>
+#include <QEvent>
 #include <QGuiApplication>
+#include <QMouseEvent>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QTimer>
@@ -109,8 +111,7 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
   connect(m_captureSocket, &CaptureSocket::frameReceived, this,
           [this](quint32 slot, int syncFd) {
             uint32_t channel = slot / kCaptureSlotCount;
-            m_channelLastFrameMs[channel] =
-                QDateTime::currentMSecsSinceEpoch();
+            m_channelLastFrameMs[channel] = QDateTime::currentMSecsSinceEpoch();
             if (WallpaperCaptureItem *item = channelItem(channel)) {
               item->stageFrame(slot, syncFd);
             } else {
@@ -137,6 +138,12 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
   m_ctlListener->setCursorPosProvider(
       [this]() -> std::optional<std::pair<int32_t, int32_t>> {
         return std::make_pair(m_cursorX.load(), m_cursorY.load());
+      });
+  m_ctlListener->setCursorButtonsProvider(
+      [this]() -> std::optional<WallpiperProtocol::CtlResponseCursorButtons> {
+        return WallpiperProtocol::CtlResponseCursorButtons{
+            m_mouseButtons.load(), m_leftPressSeq.load(),
+            m_leftReleaseSeq.load()};
       });
   m_ctlListener->setGeometryProvider(
       [this]() -> std::optional<WallpiperProtocol::MonitorGeometry> {
@@ -224,11 +231,17 @@ void CaptureCoordinator::registerItem(WallpaperCaptureItem *item) {
     return;
   }
   m_items.push_back(item);
-  /* native videos are assigned by screen position */
+  /* native videos are assigned by screen position; desktop windows are also
+   * filtered so left clicks on the desktop reach interactive wallpapers */
   auto watchScreen = [this](QQuickWindow *window) {
     if (window) {
       connect(window, &QWindow::screenChanged, this,
               &CaptureCoordinator::applyNativeVideos, Qt::UniqueConnection);
+      if (m_watchedWindows.insert(window).second) {
+        window->installEventFilter(this);
+        connect(window, &QObject::destroyed, this,
+                [this, window]() { m_watchedWindows.erase(window); });
+      }
     }
     applyNativeVideos();
   };
@@ -260,6 +273,43 @@ void CaptureCoordinator::unregisterItem(WallpaperCaptureItem *item) {
   if (m_items.empty()) {
     teardownSockets();
   }
+}
+
+bool CaptureCoordinator::eventFilter(QObject *watched, QEvent *event) {
+  if (event) {
+    switch (event->type()) {
+    case QEvent::MouseButtonPress: {
+      auto *me = static_cast<QMouseEvent *>(event);
+      if (me->button() == Qt::LeftButton) {
+        QPoint pos = QCursor::pos();
+        m_cursorX = pos.x();
+        m_cursorY = pos.y();
+        m_mouseButtons.fetch_or(1u);
+        m_leftPressSeq.fetch_add(1u);
+      }
+      break;
+    }
+    case QEvent::MouseButtonRelease: {
+      auto *me = static_cast<QMouseEvent *>(event);
+      if (me->button() == Qt::LeftButton) {
+        QPoint pos = QCursor::pos();
+        m_cursorX = pos.x();
+        m_cursorY = pos.y();
+        m_mouseButtons.fetch_and(~1u);
+        m_leftReleaseSeq.fetch_add(1u);
+      }
+      break;
+    }
+    case QEvent::UngrabMouse:
+      if (m_mouseButtons.fetch_and(~1u) & 1u) {
+        m_leftReleaseSeq.fetch_add(1u);
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  return QObject::eventFilter(watched, event);
 }
 
 void CaptureCoordinator::reevaluateActiveItem() {

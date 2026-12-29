@@ -283,6 +283,8 @@ std::optional<CtlRequest> parseCtlRequest(const std::string &line) {
     return CtlRequest::DebugOff;
   if (trimmed == "CURSOR_POS")
     return CtlRequest::CursorPos;
+  if (trimmed == "CURSOR_BUTTONS")
+    return CtlRequest::CursorButtons;
   if (trimmed == "PING")
     return CtlRequest::Ping;
   if (trimmed == "RENDER_NODE")
@@ -358,7 +360,8 @@ std::optional<VideoRequest> parseCtlRequestVideo(const std::string &line) {
   return request;
 }
 
-std::optional<VideoOffRequest> parseCtlRequestVideoOff(const std::string &line) {
+std::optional<VideoOffRequest>
+parseCtlRequestVideoOff(const std::string &line) {
   std::string trimmed = trimmedLine(line);
   VideoOffRequest request;
   if (trimmed == "VIDEO_OFF") {
@@ -425,7 +428,8 @@ parseCtlRequestVideoSettings(const std::string &line) {
   return request;
 }
 
-std::optional<CtlRequestCapture> parseCtlRequestCapture(const std::string &line) {
+std::optional<CtlRequestCapture>
+parseCtlRequestCapture(const std::string &line) {
   std::string trimmed = line;
   while (!trimmed.empty() &&
          std::isspace(static_cast<unsigned char>(trimmed.back()))) {
@@ -479,6 +483,8 @@ std::string encodeCtlRequest(CtlRequest request) {
     return "DEBUG_OFF\n";
   case CtlRequest::CursorPos:
     return "CURSOR_POS\n";
+  case CtlRequest::CursorButtons:
+    return "CURSOR_BUTTONS\n";
   case CtlRequest::Ping:
     return "PING\n";
   case CtlRequest::RenderNode:
@@ -508,6 +514,11 @@ std::string encodeCtlResponse(const CtlResponse &response) {
   if (const auto *cursor = std::get_if<CtlResponseCursorPos>(&response)) {
     return "CURSOR_POS " + std::to_string(cursor->x) + " " +
            std::to_string(cursor->y) + "\n";
+  }
+  if (const auto *btns = std::get_if<CtlResponseCursorButtons>(&response)) {
+    return "CURSOR_BUTTONS " + std::to_string(btns->buttons) + " " +
+           std::to_string(btns->leftPressSeq) + " " +
+           std::to_string(btns->leftReleaseSeq) + "\n";
   }
   if (const auto *node = std::get_if<CtlResponseRenderNode>(&response)) {
     return "RENDER_NODE " + std::to_string(node->major) + " " +
