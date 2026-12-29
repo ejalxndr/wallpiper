@@ -27,6 +27,19 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool detect_web_process(void) {
+  FILE *f = fopen("/proc/self/cmdline", "r");
+  if (!f) {
+    return false;
+  }
+  char cmdline[8192];
+  size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, f);
+  fclose(f);
+  cmdline[n] = '\0';
+  return memmem(cmdline, n, "webwallpaper64.exe",
+                strlen("webwallpaper64.exe")) != NULL;
+}
+
 static bool detect_target_process(void) {
   FILE *f = fopen("/proc/self/comm", "r");
   if (f) {
@@ -42,27 +55,24 @@ static bool detect_target_process(void) {
     }
   }
 
-  f = fopen("/proc/self/cmdline", "r");
-  if (f) {
-    char cmdline[8192];
-    size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, f);
-    fclose(f);
-    cmdline[n] = '\0';
-    if (memmem(cmdline, n, "webwallpaper64.exe",
-               strlen("webwallpaper64.exe")) != NULL) {
-      return true;
-    }
-  }
-
-  return false;
+  return detect_web_process();
 }
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static bool g_is_target = false;
+static bool g_is_web = false;
 
-static void init_once(void) { g_is_target = detect_target_process(); }
+static void init_once(void) {
+  g_is_web = detect_web_process();
+  g_is_target = g_is_web || detect_target_process();
+}
 
 bool wp_capture_is_target_process(void) {
   pthread_once(&g_once, init_once);
   return g_is_target;
+}
+
+bool wp_capture_is_web_process(void) {
+  pthread_once(&g_once, init_once);
+  return g_is_web;
 }

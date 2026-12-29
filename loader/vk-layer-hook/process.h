@@ -26,3 +26,7 @@
 #include <stdbool.h>
 
 bool wp_capture_is_target_process(void);
+
+/* webwallpaper64.exe (WE's CEF host for web wallpapers) or one of its
+ * Chromium subprocesses. */
+bool wp_capture_is_web_process(void);
