@@ -37,6 +37,7 @@
 #include <unordered_set>
 #include <vector>
 
+QT_FORWARD_DECLARE_CLASS(QQuickWindow)
 QT_FORWARD_DECLARE_CLASS(QTimer)
 
 namespace WallpiperKde {
@@ -55,6 +56,9 @@ public:
   void setNativeVideoSupported(bool supported);
   void reevaluateActiveItem();
   bool captureChannel(uint32_t channel, const QString &path, QString &err);
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
   explicit CaptureCoordinator(QObject *parent = nullptr);
@@ -90,8 +94,8 @@ private:
   void handleSetDebug(bool enabled);
 
   void handleBuf(quint32 slot, quint32 width, quint32 height, quint32 format,
-                quint32 stride, quint64 modifier, bool hasGeometry,
-                qint32 geomX, qint32 geomY, int fd, int syncFd);
+                 quint32 stride, quint64 modifier, bool hasGeometry,
+                 qint32 geomX, qint32 geomY, int fd, int syncFd);
   void retryPendingBufs();
   void clearPendingBufs();
   void restoreChannelsFromKnownBufs();
@@ -113,6 +117,7 @@ private:
   bool positionTaken(const PendingBuf &buf) const;
 
   std::vector<WallpaperCaptureItem *> m_items;
+  std::unordered_set<QQuickWindow *> m_watchedWindows;
   std::unordered_map<uint32_t, WallpaperCaptureItem *> m_channelItems;
   WallpaperCaptureItem *m_primaryItem = nullptr;
 
@@ -143,6 +148,9 @@ private:
   QTimer *m_pendingRetryTimer = nullptr;
   std::atomic<int32_t> m_cursorX{0};
   std::atomic<int32_t> m_cursorY{0};
+  std::atomic<uint32_t> m_mouseButtons{0};
+  std::atomic<uint32_t> m_leftPressSeq{0};
+  std::atomic<uint32_t> m_leftReleaseSeq{0};
 };
 
 } // namespace WallpiperKde
