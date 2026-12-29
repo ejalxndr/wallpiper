@@ -67,13 +67,17 @@ private:
   WallpaperCaptureItem *itemAtPosition(qint32 x, qint32 y) const;
   WallpaperCaptureItem *claimItemForPosition(uint32_t channel, qint32 x,
                                              qint32 y);
+  bool itemMatchesSize(WallpaperCaptureItem *item, quint32 width,
+                       quint32 height,
+                       const std::optional<QString> &x11Name) const;
   WallpaperCaptureItem *claimItemForSize(uint32_t channel, quint32 width,
-                                         quint32 height);
+                                         quint32 height, bool allowTakeover);
   WallpaperCaptureItem *claimItemByOutputName(uint32_t channel,
                                               const QString &name);
   WallpaperCaptureItem *claimItem(uint32_t channel, quint32 width,
                                   quint32 height, bool hasGeometry,
-                                  qint32 geomX, qint32 geomY);
+                                  qint32 geomX, qint32 geomY,
+                                  bool allowTakeover = true);
 
   std::optional<WallpiperProtocol::MonitorGeometry>
   geometryFromActiveItem() const;
