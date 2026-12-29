@@ -22,6 +22,8 @@
  */
 
 #include "cursor.h"
+#include "pe_iat.h"
+#include "progman.h"
 #include "util.h"
 
 #define SNARE_STATIC
@@ -143,6 +145,81 @@ static void install_get_cursor_pos_hook(void) {
   g_get_cursor_pos_hook = hook;
   debug_log("install_get_cursor_pos_hook: inline hook installed on "
             "user32.dll!GetCursorPos");
+}
+
+/*
+ * Wallpaper Engine polls GetCursorPos() per monitor and converts it with
+ * ScreenToClient(wallpaper_hwnd, &pt) without checking whether the point lies
+ * inside that wallpaper window. For side-by-side monitors, a cursor on monitor
+ * A has an out-of-bounds X but an in-bounds Y on monitor B, so shaders/effects
+ * that clamp X to [0, 1] animate vertically along monitor B's edge whenever the
+ * cursor moves on monitor A.
+ *
+ * Returning FALSE when the cursor falls outside a wallpaper child window's
+ * client rect makes Wallpaper Engine skip updating that monitor's pointer.
+ */
+typedef BOOL(WINAPI *ScreenToClient_t)(HWND, LPPOINT);
+static ScreenToClient_t real_ScreenToClient;
+
+static BOOL is_wallpaper_child_window(HWND hwnd) {
+  if (!hwnd || !g_fake_empty_workerw || hwnd == g_fake_empty_workerw) {
+    return FALSE;
+  }
+  HWND cur = GetParent(hwnd);
+  for (int depth = 0; cur && depth < 32; depth++) {
+    if (cur == g_fake_empty_workerw) {
+      return TRUE;
+    }
+    cur = GetParent(cur);
+  }
+  return FALSE;
+}
+
+static BOOL WINAPI fake_ScreenToClient(HWND hwnd, LPPOINT lpPoint) {
+  if (!real_ScreenToClient) {
+    return FALSE;
+  }
+  if (!lpPoint || !is_wallpaper_child_window(hwnd)) {
+    return real_ScreenToClient(hwnd, lpPoint);
+  }
+
+  POINT pt = *lpPoint;
+  if (!real_ScreenToClient(hwnd, &pt)) {
+    return FALSE;
+  }
+
+  RECT rc;
+  if (GetClientRect && GetClientRect(hwnd, &rc) && rc.right > rc.left &&
+      rc.bottom > rc.top) {
+    if (pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top ||
+        pt.y >= rc.bottom) {
+      return FALSE;
+    }
+  }
+
+  *lpPoint = pt;
+  return TRUE;
+}
+
+static void install_screen_to_client_hook(void) {
+  /* Pre-seed with the resolved user32!ScreenToClient before patching IATs so
+   * concurrent callers cannot observe a NULL real_ScreenToClient. */
+  real_ScreenToClient = ScreenToClient;
+  FARPROC orig = NULL;
+  int patched =
+      patch_iat_all_modules("USER32.dll", "ScreenToClient",
+                            (FARPROC)(void *)fake_ScreenToClient, &orig);
+  if (orig) {
+    real_ScreenToClient = (ScreenToClient_t)(void *)orig;
+  }
+  {
+    char logbuf[96];
+    wsprintfA(logbuf,
+              "install_screen_to_client_hook: patch_iat_all_modules "
+              "ScreenToClient patched=%d modules",
+              patched);
+    debug_log(logbuf);
+  }
 }
 
 #define WP_CURSOR_IPC_MAGIC 0x57504332u
@@ -402,6 +479,7 @@ static DWORD WINAPI cursor_ipc_poll_thread(LPVOID param) {
 
 void install_cursor_hooks(void) {
   install_get_cursor_pos_hook();
+  install_screen_to_client_hook();
 
   HANDLE cursor_thread =
       CreateThread(NULL, 0, cursor_forward_thread, NULL, 0, NULL);
