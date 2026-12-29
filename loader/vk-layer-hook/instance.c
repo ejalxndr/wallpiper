@@ -108,6 +108,10 @@ static const char *const REQUIRED_DEVICE_EXTENSIONS[] = {
     "VK_KHR_image_format_list",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
+    /* capture slots are exported as dma-bufs (vkGetMemoryFdKHR) */
+    "VK_KHR_external_memory",
+    "VK_KHR_external_memory_fd",
+    "VK_EXT_external_memory_dma_buf",
 };
 #define REQUIRED_DEVICE_EXTENSION_COUNT                                        \
   (sizeof(REQUIRED_DEVICE_EXTENSIONS) / sizeof(REQUIRED_DEVICE_EXTENSIONS[0]))
@@ -118,6 +122,26 @@ static const char *const REQUIRED_INSTANCE_EXTENSIONS[] = {
 #define REQUIRED_INSTANCE_EXTENSION_COUNT                                      \
   (sizeof(REQUIRED_INSTANCE_EXTENSIONS) /                                      \
    sizeof(REQUIRED_INSTANCE_EXTENSIONS[0]))
+
+/*
+ * Device extensions hidden from the layers/ICD client above us (winevulkan /
+ * win32u) in webwallpaper64 processes.
+ *
+ * Chromium presents into HWNDs that live under wallpiper's hidden WorkerW.
+ * GE-Proton's winewayland "child rendering" patches then replace the host
+ * swapchain with a win32u-managed one that ships frames to the window owner
+ * as dma-bufs, so vkCreateSwapchainKHR/vkQueuePresentKHR never reach this
+ * layer and nothing is captured. win32u only takes that path when the
+ * physical device advertises VK_EXT_external_memory_dma_buf; hiding it makes
+ * win32u fall back to a regular host swapchain. The layer still enables the
+ * extension itself (REQUIRED_DEVICE_EXTENSIONS) for its own capture slots.
+ */
+static const char *const WEB_HIDDEN_DEVICE_EXTENSIONS[] = {
+    "VK_EXT_external_memory_dma_buf",
+};
+#define WEB_HIDDEN_DEVICE_EXTENSION_COUNT                                      \
+  (sizeof(WEB_HIDDEN_DEVICE_EXTENSIONS) /                                      \
+   sizeof(WEB_HIDDEN_DEVICE_EXTENSIONS[0]))
 
 /*
  * Every live instance's next-in-chain functions. A process can have several
@@ -138,6 +162,8 @@ typedef struct {
   PFN_vkGetPhysicalDeviceProperties get_physical_device_properties;
   PFN_vkEnumeratePhysicalDevices enumerate_physical_devices;
   PFN_vkEnumeratePhysicalDeviceGroups enumerate_physical_device_groups;
+  PFN_vkEnumerateDeviceExtensionProperties
+      enumerate_device_extension_properties;
   PFN_wp_vkCreateXlibSurfaceKHR create_xlib_surface_khr;
 } wp_instance_data_t;
 
@@ -178,6 +204,9 @@ static void instance_register(VkInstance instance,
         (PFN_vkEnumeratePhysicalDeviceGroups)next_gipa(
             instance, "vkEnumeratePhysicalDeviceGroupsKHR");
   }
+  data.enumerate_device_extension_properties =
+      (PFN_vkEnumerateDeviceExtensionProperties)next_gipa(
+          instance, "vkEnumerateDeviceExtensionProperties");
   data.create_xlib_surface_khr = (PFN_wp_vkCreateXlibSurfaceKHR)next_gipa(
       instance, "vkCreateXlibSurfaceKHR");
 
@@ -511,6 +540,97 @@ VKAPI_ATTR void VKAPI_CALL wp_DestroyInstance(
   }
 }
 
+/* Unfiltered device extension list from the next layer/ICD; caller frees. */
+static VkExtensionProperties *
+query_device_extensions(VkPhysicalDevice physical_device, uint32_t *out_count) {
+  *out_count = 0;
+  wp_instance_data_t inst;
+  if (!instance_lookup(physical_device, &inst) ||
+      !inst.enumerate_device_extension_properties) {
+    return NULL;
+  }
+  uint32_t count = 0;
+  if (inst.enumerate_device_extension_properties(physical_device, NULL, &count,
+                                                 NULL) != VK_SUCCESS ||
+      count == 0) {
+    return NULL;
+  }
+  VkExtensionProperties *props = malloc(count * sizeof(*props));
+  if (!props) {
+    return NULL;
+  }
+  VkResult res = inst.enumerate_device_extension_properties(
+      physical_device, NULL, &count, props);
+  if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+    free(props);
+    return NULL;
+  }
+  *out_count = count;
+  return props;
+}
+
+static bool extension_listed(const VkExtensionProperties *props, uint32_t count,
+                             const char *name) {
+  for (uint32_t i = 0; i < count; i++) {
+    if (strcmp(props[i].extensionName, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool is_web_hidden_device_extension(const char *name) {
+  for (size_t i = 0; i < WEB_HIDDEN_DEVICE_EXTENSION_COUNT; i++) {
+    if (strcmp(name, WEB_HIDDEN_DEVICE_EXTENSIONS[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wp_EnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char *pLayerName,
+    uint32_t *pPropertyCount, VkExtensionProperties *pProperties) {
+  wp_instance_data_t inst;
+  if (!instance_lookup(physicalDevice, &inst) ||
+      !inst.enumerate_device_extension_properties) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  if (pLayerName || !wp_capture_is_web_process()) {
+    return inst.enumerate_device_extension_properties(
+        physicalDevice, pLayerName, pPropertyCount, pProperties);
+  }
+
+  uint32_t all_count = 0;
+  VkExtensionProperties *all =
+      query_device_extensions(physicalDevice, &all_count);
+  if (!all) {
+    return inst.enumerate_device_extension_properties(
+        physicalDevice, pLayerName, pPropertyCount, pProperties);
+  }
+
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < all_count; i++) {
+    if (!is_web_hidden_device_extension(all[i].extensionName)) {
+      all[kept++] = all[i];
+    }
+  }
+
+  VkResult res = VK_SUCCESS;
+  if (!pProperties) {
+    *pPropertyCount = kept;
+  } else {
+    uint32_t n = *pPropertyCount < kept ? *pPropertyCount : kept;
+    memcpy(pProperties, all, n * sizeof(*all));
+    *pPropertyCount = n;
+    if (n < kept) {
+      res = VK_INCOMPLETE;
+    }
+  }
+  free(all);
+  return res;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
     VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
     const VkAllocationCallbacks *pAllocator, VkDevice *pDevice) {
@@ -543,6 +663,9 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
   const char **extension_ptrs = NULL;
 
   if (wp_capture_is_target_process()) {
+    uint32_t supported_count = 0;
+    VkExtensionProperties *supported =
+        query_device_extensions(physicalDevice, &supported_count);
     size_t base_count = pCreateInfo->enabledExtensionCount;
     size_t max_count = base_count + REQUIRED_DEVICE_EXTENSION_COUNT;
     extension_ptrs = malloc(max_count * sizeof(const char *));
@@ -560,13 +683,18 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
             break;
           }
         }
-        if (!present) {
+        /* if the support query failed, keep the old inject-unconditionally
+         * behaviour rather than silently dropping capture support */
+        if (!present &&
+            (!supported || extension_listed(supported, supported_count,
+                                            REQUIRED_DEVICE_EXTENSIONS[r]))) {
           extension_ptrs[n++] = REQUIRED_DEVICE_EXTENSIONS[r];
         }
       }
       modified_info.enabledExtensionCount = (uint32_t)n;
       modified_info.ppEnabledExtensionNames = extension_ptrs;
     }
+    free(supported);
   }
 
   VkResult res =
@@ -635,6 +763,8 @@ vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
       {"vkCreateInstance", (PFN_vkVoidFunction)wp_CreateInstance},
       {"vkDestroyInstance", (PFN_vkVoidFunction)wp_DestroyInstance},
       {"vkCreateDevice", (PFN_vkVoidFunction)wp_CreateDevice},
+      {"vkEnumerateDeviceExtensionProperties",
+       (PFN_vkVoidFunction)wp_EnumerateDeviceExtensionProperties},
       {"vkEnumeratePhysicalDevices",
        (PFN_vkVoidFunction)wp_EnumeratePhysicalDevices},
       {"vkEnumeratePhysicalDeviceGroups",
