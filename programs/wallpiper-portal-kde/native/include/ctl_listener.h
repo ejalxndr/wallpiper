@@ -40,7 +40,7 @@ class CtlListener : public QObject {
   Q_OBJECT
 public:
   using CursorPosProvider =
-      std::function<std::optional<std::pair<int32_t, int32_t>>()>;
+      std::function<std::optional<WallpiperProtocol::CtlResponseCursorPos>()>;
   using GeometryProvider =
       std::function<std::optional<WallpiperProtocol::MonitorGeometry>()>;
   using DetachHandler = std::function<void()>;

@@ -51,6 +51,7 @@ namespace WallpiperKde {
 namespace {
 constexpr int kCursorSampleIntervalMs = 8;
 constexpr int kPendingBufRetryIntervalMs = 250;
+constexpr int32_t kCursorNormScale = 1000000;
 
 /* must match loader/vk-layer-hook/config.h */
 constexpr uint32_t kCaptureSlotCount = 3;
@@ -65,16 +66,6 @@ bool nearlyEqual(int64_t a, int64_t b) {
   return std::abs(a - b) <= kGeometryTolerancePx;
 }
 
-/*
- * X11 only has one global scale factor, which translates over to KWins Xwayland
- * policy. Needed to match synthetic monitor dimensions.
- */
-double xwaylandGlobalScale() {
-  QScreen *primary = QGuiApplication::primaryScreen();
-  double scale = primary ? primary->devicePixelRatio() : 1.0;
-  return scale > 0.0 ? scale : 1.0;
-}
-
 WallpiperProtocol::MonitorGeometry
 predictedXWaylandRect(const WallpiperProtocol::MonitorGeometry &real,
                       double globalScale) {
@@ -86,6 +77,33 @@ predictedXWaylandRect(const WallpiperProtocol::MonitorGeometry &real,
   predicted.height =
       static_cast<uint32_t>(std::lround(real.logicalHeight * globalScale));
   return predicted;
+}
+
+QScreen *screenForLogicalPos(const QPoint &pos,
+                             const QList<QScreen *> &screens) {
+  for (QScreen *screen : screens) {
+    if (screen && screen->geometry().contains(pos)) {
+      return screen;
+    }
+  }
+  QScreen *nearest = nullptr;
+  int64_t bestDist2 = -1;
+  for (QScreen *screen : screens) {
+    if (!screen) {
+      continue;
+    }
+    QRect r = screen->geometry();
+    int cx = std::clamp(pos.x(), r.x(), r.x() + std::max(0, r.width() - 1));
+    int cy = std::clamp(pos.y(), r.y(), r.y() + std::max(0, r.height() - 1));
+    int64_t dx = static_cast<int64_t>(pos.x()) - cx;
+    int64_t dy = static_cast<int64_t>(pos.y()) - cy;
+    int64_t dist2 = dx * dx + dy * dy;
+    if (!nearest || dist2 < bestDist2) {
+      nearest = screen;
+      bestDist2 = dist2;
+    }
+  }
+  return nearest;
 }
 } // namespace
 
@@ -134,8 +152,9 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
           });
 
   m_ctlListener->setCursorPosProvider(
-      [this]() -> std::optional<std::pair<int32_t, int32_t>> {
-        return std::make_pair(m_cursorX.load(), m_cursorY.load());
+      [this]() -> std::optional<WallpiperProtocol::CtlResponseCursorPos> {
+        std::lock_guard<std::mutex> lock(m_cursorMutex);
+        return m_cursorPos;
       });
   m_ctlListener->setGeometryProvider(
       [this]() -> std::optional<WallpiperProtocol::MonitorGeometry> {
@@ -208,11 +227,124 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
           [this]() { retryPendingBufs(); });
 
   m_cursorTimer->setInterval(kCursorSampleIntervalMs);
-  connect(m_cursorTimer, &QTimer::timeout, this, [this]() {
-    QPoint pos = QCursor::pos();
-    m_cursorX = pos.x();
-    m_cursorY = pos.y();
-  });
+  m_cursorTimer->setTimerType(Qt::PreciseTimer);
+  connect(m_cursorTimer, &QTimer::timeout, this, [this]() { sampleCursor(); });
+}
+
+double CaptureCoordinator::screenScale(QScreen *screen,
+                                       bool *fromWindow) const {
+  if (fromWindow) {
+    *fromWindow = false;
+  }
+  for (auto *item : m_items) {
+    QQuickWindow *win = item->window();
+    if (win && win->screen() == screen) {
+      double dpr = win->devicePixelRatio();
+      if (dpr > 0.0) {
+        if (fromWindow) {
+          *fromWindow = true;
+        }
+        return dpr;
+      }
+    }
+  }
+  double dpr = screen ? screen->devicePixelRatio() : 1.0;
+  return dpr > 0.0 ? dpr : 1.0;
+}
+
+/*
+ * X11 only has one global scale factor, which translates over to KWin's
+ * XWayland policy (the maximum scale across screens). Needed to match
+ * synthetic monitor dimensions.
+ */
+double CaptureCoordinator::xwaylandGlobalScale() const {
+  double maxScale = 0.0;
+  for (auto *item : m_items) {
+    QQuickWindow *win = item->window();
+    if (win && win->devicePixelRatio() > maxScale) {
+      maxScale = win->devicePixelRatio();
+    }
+  }
+  if (maxScale > 0.0) {
+    return maxScale;
+  }
+  QScreen *primary = QGuiApplication::primaryScreen();
+  double scale = primary ? primary->devicePixelRatio() : 1.0;
+  return scale > 0.0 ? scale : 1.0;
+}
+
+void CaptureCoordinator::sampleCursor() {
+  QPoint pos = QCursor::pos();
+  WallpiperProtocol::CtlResponseCursorPos sample;
+  sample.x = pos.x();
+  sample.y = pos.y();
+
+  const QList<QScreen *> screens = QGuiApplication::screens();
+  QScreen *active = screenForLogicalPos(pos, screens);
+  if (active) {
+    QRect r = active->geometry();
+    bool fromWindow = false;
+    double scale = screenScale(active, &fromWindow);
+
+    double u =
+        r.width() > 0
+            ? std::clamp((pos.x() - r.x()) / static_cast<double>(r.width()),
+                         0.0, 1.0)
+            : 0.0;
+    double v =
+        r.height() > 0
+            ? std::clamp((pos.y() - r.y()) / static_cast<double>(r.height()),
+                         0.0, 1.0)
+            : 0.0;
+
+    int minX = r.x();
+    int minY = r.y();
+    int maxX = r.x() + r.width();
+    int maxY = r.y() + r.height();
+    for (QScreen *s : screens) {
+      if (!s) {
+        continue;
+      }
+      QRect g = s->geometry();
+      minX = std::min(minX, g.x());
+      minY = std::min(minY, g.y());
+      maxX = std::max(maxX, g.x() + g.width());
+      maxY = std::max(maxY, g.y() + g.height());
+    }
+    double bw = static_cast<double>(maxX - minX);
+    double bh = static_cast<double>(maxY - minY);
+    double scx = bw > 0.0 ? (r.x() + r.width() * 0.5 - minX) / bw : 0.5;
+    double scy = bh > 0.0 ? (r.y() + r.height() * 0.5 - minY) / bh : 0.5;
+
+    sample.hasMonitor = true;
+    sample.normX = static_cast<int32_t>(std::lround(u * kCursorNormScale));
+    sample.normY = static_cast<int32_t>(std::lround(v * kCursorNormScale));
+    sample.monitorCx = static_cast<int32_t>(
+        std::lround(std::clamp(scx, 0.0, 1.0) * kCursorNormScale));
+    sample.monitorCy = static_cast<int32_t>(
+        std::lround(std::clamp(scy, 0.0, 1.0) * kCursorNormScale));
+    if (fromWindow) {
+      sample.physWidth = static_cast<int32_t>(std::lround(r.width() * scale));
+      sample.physHeight = static_cast<int32_t>(std::lround(r.height() * scale));
+    }
+
+    /* Fallback Wine-space coordinates for older clients that only read x, y:
+     * primary output at (0, 0), other outputs offset in physical pixels. */
+    QScreen *primary = QGuiApplication::primaryScreen();
+    if (primary) {
+      const QPoint origin = r.topLeft();
+      const QPoint primaryOrigin = primary->geometry().topLeft();
+      double fx = (origin.x() - primaryOrigin.x()) * scale +
+                  (pos.x() - origin.x()) * scale;
+      double fy = (origin.y() - primaryOrigin.y()) * scale +
+                  (pos.y() - origin.y()) * scale;
+      sample.x = static_cast<int32_t>(std::lround(fx));
+      sample.y = static_cast<int32_t>(std::lround(fy));
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(m_cursorMutex);
+  m_cursorPos = sample;
 }
 
 CaptureCoordinator::~CaptureCoordinator() { teardownSockets(); }
