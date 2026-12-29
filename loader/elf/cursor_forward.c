@@ -54,7 +54,7 @@ static bool ctl_socket_path(char *out, size_t out_len) {
   return n > 0 && (size_t)n < out_len;
 }
 
-static bool query_cursor_pos(int *x, int *y) {
+static bool ctl_query(const char *cmd, char *buf, size_t buf_len) {
   char path[256];
   if (!ctl_socket_path(path, sizeof(path))) {
     return false;
@@ -79,16 +79,15 @@ static bool query_cursor_pos(int *x, int *y) {
     return false;
   }
 
-  static const char cmd[] = "CURSOR_POS\n";
-  if (write(sock, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
+  size_t cmd_len = strlen(cmd);
+  if (write(sock, cmd, cmd_len) != (ssize_t)cmd_len) {
     close(sock);
     return false;
   }
 
-  char buf[64];
   size_t total = 0;
-  while (total < sizeof(buf) - 1) {
-    ssize_t n = read(sock, buf + total, sizeof(buf) - 1 - total);
+  while (total < buf_len - 1) {
+    ssize_t n = read(sock, buf + total, buf_len - 1 - total);
     if (n <= 0) {
       break;
     }
@@ -96,8 +95,35 @@ static bool query_cursor_pos(int *x, int *y) {
   }
   close(sock);
   buf[total] = '\0';
+  return total > 0;
+}
 
+static bool query_cursor_pos(int *x, int *y) {
+  char buf[64];
+  if (!ctl_query("CURSOR_POS\n", buf, sizeof(buf))) {
+    return false;
+  }
   return sscanf(buf, "CURSOR_POS %d %d", x, y) == 2;
+}
+
+static bool query_cursor_buttons(uint32_t *buttons, uint32_t *press_seq,
+                                 uint32_t *release_seq, bool *supported) {
+  char buf[64];
+  if (!ctl_query("CURSOR_BUTTONS\n", buf, sizeof(buf))) {
+    return false;
+  }
+  if (strncmp(buf, "ERR unrecognized", 16) == 0) {
+    *supported = false;
+    return false;
+  }
+  unsigned b = 0, p = 0, r = 0;
+  if (sscanf(buf, "CURSOR_BUTTONS %u %u %u", &b, &p, &r) == 3) {
+    *buttons = (uint32_t)b;
+    *press_seq = (uint32_t)p;
+    *release_seq = (uint32_t)r;
+    return true;
+  }
+  return false;
 }
 
 static int open_output_file(void) {
@@ -168,10 +194,18 @@ static void *cursor_forward_thread(void *arg) {
     return NULL;
   }
 
+  bool buttons_supported = true;
+  uint32_t buttons = 0, press_seq = 0, release_seq = 0;
+
   for (;;) {
     int x, y;
     if (query_cursor_pos(&x, &y)) {
-      int32_t payload[2] = {(int32_t)x, (int32_t)y};
+      if (buttons_supported) {
+        query_cursor_buttons(&buttons, &press_seq, &release_seq,
+                             &buttons_supported);
+      }
+      int32_t payload[5] = {(int32_t)x, (int32_t)y, (int32_t)buttons,
+                            (int32_t)press_seq, (int32_t)release_seq};
       if (pwrite(fd, payload, sizeof(payload), 0) != (ssize_t)sizeof(payload)) {
         wp_log("cursor forward: pwrite failed");
       }
