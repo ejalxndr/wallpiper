@@ -22,23 +22,87 @@
  */
 
 #include "waitobj.h"
-#include "pe_iat.h"
-#include "util.h"
 #include "imports.h"
 #include "libc.h"
+#include "pe_iat.h"
+#include "util.h"
 
 typedef struct wp_wait_object_s {
   HANDLE target;
+  HANDLE cancel_event;
+  HANDLE thread;
+  DWORD thread_id;
   WAITORTIMERCALLBACK callback;
   PVOID context;
   DWORD timeout_ms;
   ULONG flags;
   volatile LONG cancelled;
+  volatile LONG completed;
+  volatile LONG refs;
+  volatile LONGLONG completion_event;
 } wp_wait_object_t;
+
+#define WP_MAX_ACTIVE_WAITS 64
+static wp_wait_object_t *g_active_waits[WP_MAX_ACTIVE_WAITS];
+static volatile LONG g_active_waits_lock;
+
+typedef BOOL(WINAPI *TerminateProcess_t)(HANDLE, UINT);
+static TerminateProcess_t real_TerminateProcess;
+
+static void active_waits_lock(void) {
+  while (InterlockedCompareExchange(&g_active_waits_lock, 1, 0) != 0) {
+    Sleep(0);
+  }
+}
+
+static void active_waits_unlock(void) {
+  InterlockedExchange(&g_active_waits_lock, 0);
+}
+
+static void active_waits_add(wp_wait_object_t *w) {
+  active_waits_lock();
+  for (int i = 0; i < WP_MAX_ACTIVE_WAITS; i++) {
+    if (!g_active_waits[i]) {
+      g_active_waits[i] = w;
+      break;
+    }
+  }
+  active_waits_unlock();
+}
+
+static void active_waits_remove(wp_wait_object_t *w) {
+  active_waits_lock();
+  for (int i = 0; i < WP_MAX_ACTIVE_WAITS; i++) {
+    if (g_active_waits[i] == w) {
+      g_active_waits[i] = NULL;
+      break;
+    }
+  }
+  active_waits_unlock();
+}
+
+static void signal_completion_event(wp_wait_object_t *w) {
+  HANDLE ev = (HANDLE)(ULONG_PTR)InterlockedExchange64(&w->completion_event, 0);
+  if (ev) {
+    SetEvent(ev);
+  }
+}
+
+static void wait_object_release(wp_wait_object_t *w) {
+  if (InterlockedDecrement(&w->refs) == 0) {
+    if (w->thread) {
+      CloseHandle(w->thread);
+    }
+    if (w->cancel_event) {
+      CloseHandle(w->cancel_event);
+    }
+    free(w);
+  }
+}
 
 static DWORD WINAPI wait_thread_proc(LPVOID param) {
   wp_wait_object_t *w = (wp_wait_object_t *)param;
-  DWORD elapsed = 0;
+  HANDLE handles[2] = {w->cancel_event, w->target};
   char logbuf[128];
 
   for (;;) {
@@ -47,47 +111,55 @@ static DWORD WINAPI wait_thread_proc(LPVOID param) {
       break;
     }
 
-    DWORD slice = 200;
-    if (w->timeout_ms != INFINITE) {
-      DWORD left = (w->timeout_ms > elapsed) ? (w->timeout_ms - elapsed) : 0;
-      if (left < slice)
-        slice = left;
+    DWORD result = WaitForMultipleObjects(2, handles, FALSE, w->timeout_ms);
+    if (result == WAIT_OBJECT_0) {
+      debug_log("waiter_thread_proc: cancel event signaled, exiting");
+      break;
     }
 
-    DWORD result = WaitForSingleObject(w->target, slice);
-    elapsed += slice;
+    if (result == WAIT_OBJECT_0 + 1) {
+      if (InterlockedCompareExchange(&w->cancelled, 0, 0)) {
+        debug_log("waiter_thread_proc: cancelled while signaling, exiting");
+        break;
+      }
 
-    wsprintfA(logbuf, "waiter_thread_proc: slice=%lu result=%lu elapsed=%lu",
-              (unsigned long)slice, (unsigned long)result,
-              (unsigned long)elapsed);
-    debug_log(logbuf);
+      DWORD exit_code = 0;
+      BOOL got_exit_code = GetExitCodeProcess(w->target, &exit_code);
+      wsprintfA(logbuf,
+                "waiter_thread_proc: GetExitCodeProcess=%d exitCode=%lu",
+                got_exit_code, (unsigned long)exit_code);
+      debug_log(logbuf);
 
-    DWORD exit_code = 0;
-    BOOL got_exit_code = GetExitCodeProcess(w->target, &exit_code);
-    wsprintfA(logbuf, "waiter_thread_proc: GetExitCodeProcess=%d exitCode=%lu",
-              got_exit_code, (unsigned long)exit_code);
-    debug_log(logbuf);
-
-    if (result == WAIT_OBJECT_0) {
       debug_log("waiter_thread_proc: calling callback (signaled)");
       w->callback(w->context, FALSE);
       debug_log("waiter_thread_proc: callback returned (signaled)");
       break;
     }
 
-    if (w->timeout_ms != INFINITE && elapsed >= w->timeout_ms) {
+    if (result == WAIT_TIMEOUT) {
+      if (InterlockedCompareExchange(&w->cancelled, 0, 0)) {
+        debug_log("waiter_thread_proc: cancelled on timeout, exiting");
+        break;
+      }
       debug_log("waiter_thread_proc: calling callback (timeout)");
       w->callback(w->context, TRUE);
       debug_log("waiter_thread_proc: callback returned (timeout)");
       if (w->flags & WT_EXECUTEONLYONCE) {
         break;
       }
-      elapsed = 0;
+      continue;
     }
+
+    wsprintfA(logbuf, "waiter_thread_proc: wait ended with result=%lu",
+              (unsigned long)result);
+    debug_log(logbuf);
+    break;
   }
 
+  InterlockedExchange(&w->completed, 1);
+  signal_completion_event(w);
   debug_log("waiter_thread_proc: exiting");
-  free(w);
+  wait_object_release(w);
   return 0;
 }
 
@@ -98,43 +170,116 @@ static BOOL WINAPI fake_RegisterWaitForSingleObject(
     return FALSE;
   }
 
-  wp_wait_object_t *w = (wp_wait_object_t *)malloc(sizeof(wp_wait_object_t));
+  wp_wait_object_t *w = (wp_wait_object_t *)calloc(1, sizeof(wp_wait_object_t));
   if (!w) {
     return FALSE;
   }
+  w->cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!w->cancel_event) {
+    free(w);
+    return FALSE;
+  }
+
   w->target = hObject;
   w->callback = Callback;
   w->context = Context;
   w->timeout_ms = dwMilliseconds;
   w->flags = dwFlags;
-  w->cancelled = 0;
+  w->refs = 2; /* one for the wait thread, one for UnregisterWait(Ex) */
 
-  HANDLE thread = CreateThread(NULL, 0, wait_thread_proc, w, 0, NULL);
-  if (!thread) {
+  w->thread = CreateThread(NULL, 0, wait_thread_proc, w, 0, &w->thread_id);
+  if (!w->thread) {
+    CloseHandle(w->cancel_event);
     free(w);
     return FALSE;
   }
-  CloseHandle(thread);
 
+  active_waits_add(w);
   *phNewWaitObject = (HANDLE)w;
   debug_log("fake_RegisterWaitForSingleObject: registered");
   return TRUE;
 }
 
-static BOOL WINAPI fake_UnregisterWait(HANDLE WaitHandle) {
-  if (!WaitHandle) {
+static BOOL WINAPI fake_UnregisterWaitEx(HANDLE WaitHandle,
+                                         HANDLE CompletionEvent) {
+  if (!WaitHandle || WaitHandle == INVALID_HANDLE_VALUE) {
     return FALSE;
   }
   wp_wait_object_t *w = (wp_wait_object_t *)WaitHandle;
+  active_waits_remove(w);
   InterlockedExchange(&w->cancelled, 1);
+  SetEvent(w->cancel_event);
+
+  if (CompletionEvent == INVALID_HANDLE_VALUE) {
+    if (GetCurrentThreadId() != w->thread_id) {
+      WaitForSingleObject(w->thread, INFINITE);
+    }
+  } else if (CompletionEvent != NULL) {
+    InterlockedExchange64(&w->completion_event,
+                          (LONGLONG)(ULONG_PTR)CompletionEvent);
+    if (InterlockedCompareExchange(&w->completed, 0, 0) != 0) {
+      signal_completion_event(w);
+    }
+  }
+
   debug_log("fake_UnregisterWait: cancelled");
+  wait_object_release(w);
   return TRUE;
 }
 
-static BOOL WINAPI fake_UnregisterWaitEx(HANDLE WaitHandle,
-                                         HANDLE CompletionEvent) {
-  (void)CompletionEvent;
-  return fake_UnregisterWait(WaitHandle);
+static BOOL WINAPI fake_UnregisterWait(HANDLE WaitHandle) {
+  return fake_UnregisterWaitEx(WaitHandle, NULL);
+}
+
+/*
+ * Wallpaper Engine stops a stubborn webwallpaper64.exe with:
+ *   KillProcess() -> TerminateProcess(hProcess, -1)
+ *   Update()      -> checks and clears this->exited
+ *   StopProcess() -> UnregisterWaitEx(hWait, -1), CloseHandle(hProcess)
+ *                    (does NOT clear this->exited)
+ * If our wait thread wakes up after TerminateProcess and sets this->exited = 1
+ * between Update() and StopProcess()'s UnregisterWaitEx, the next web
+ * wallpaper launched on the same ProcessWatcher inherits stale exited == 1,
+ * logs "exited with code 259 (STILL_ACTIVE)", closes its handle, and orphans
+ * the live webwallpaper64.exe holding the monitor cache lock.
+ * Cancelling and joining any waiter watching hProcess before terminating it
+ * prevents that race, and waiting briefly for hProcess to exit ensures CEF's
+ * cache lock is released before the replacement starts.
+ */
+static BOOL WINAPI fake_TerminateProcess(HANDLE hProcess, UINT uExitCode) {
+  BOOL external_proc = hProcess && hProcess != INVALID_HANDLE_VALUE &&
+                       hProcess != GetCurrentProcess();
+  if (external_proc) {
+    wp_wait_object_t *matched[WP_MAX_ACTIVE_WAITS];
+    int nmatched = 0;
+
+    active_waits_lock();
+    for (int i = 0; i < WP_MAX_ACTIVE_WAITS; i++) {
+      wp_wait_object_t *w = g_active_waits[i];
+      if (w && w->target == hProcess) {
+        InterlockedIncrement(&w->refs);
+        InterlockedExchange(&w->cancelled, 1);
+        SetEvent(w->cancel_event);
+        matched[nmatched++] = w;
+      }
+    }
+    active_waits_unlock();
+
+    DWORD self_tid = GetCurrentThreadId();
+    for (int i = 0; i < nmatched; i++) {
+      if (self_tid != matched[i]->thread_id) {
+        WaitForSingleObject(matched[i]->thread, INFINITE);
+      }
+      wait_object_release(matched[i]);
+    }
+  }
+
+  BOOL ok = real_TerminateProcess ? real_TerminateProcess(hProcess, uExitCode)
+                                  : FALSE;
+  if (ok && external_proc) {
+    WaitForSingleObject(hProcess, 1000);
+  }
+  return ok;
 }
 
 void install_wait_hooks(void) {
@@ -159,4 +304,12 @@ void install_wait_hooks(void) {
   debug_log(orig_unregister_ex
                 ? "install_wait_hooks: patch_iat UnregisterWaitEx OK"
                 : "install_wait_hooks: patch_iat UnregisterWaitEx NOT FOUND");
+
+  FARPROC orig_terminate =
+      patch_iat(GetModuleHandleW(NULL), "KERNEL32.dll", "TerminateProcess",
+                (FARPROC)fake_TerminateProcess);
+  real_TerminateProcess = (TerminateProcess_t)(void *)orig_terminate;
+  debug_log(orig_terminate
+                ? "install_wait_hooks: patch_iat TerminateProcess OK"
+                : "install_wait_hooks: patch_iat TerminateProcess NOT FOUND");
 }
