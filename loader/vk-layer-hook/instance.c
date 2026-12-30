@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <vulkan/vk_layer.h>
 
@@ -224,10 +225,16 @@ static bool instance_lookup(const void *handle, wp_instance_data_t *out) {
   return found;
 }
 
-/* Parses "major:minor" (e.g. "226:1") */
-static bool parse_preferred_render_node(int64_t *out_major,
-                                        int64_t *out_minor) {
-  const char *env = getenv("WALLPIPER_CAPTURE_RENDER_NODE");
+typedef enum {
+  WP_GPU_MODE_DISCRETE,
+  WP_GPU_MODE_INTEGRATED,
+  WP_GPU_MODE_PORTAL,
+} wp_gpu_mode_t;
+
+/* Parses "major:minor" (e.g. "226:128") from an environment variable. */
+static bool parse_render_node_env(const char *env_name, int64_t *out_major,
+                                  int64_t *out_minor) {
+  const char *env = getenv(env_name);
   if (!env || !env[0]) {
     return false;
   }
@@ -240,21 +247,169 @@ static bool parse_preferred_render_node(int64_t *out_major,
   return true;
 }
 
+static wp_gpu_mode_t parse_gpu_mode(void) {
+  const char *env = getenv("WALLPIPER_GPU");
+  if (!env || !env[0]) {
+    return WP_GPU_MODE_DISCRETE;
+  }
+  if (strcasecmp(env, "discrete") == 0 || strcasecmp(env, "dedicated") == 0 ||
+      strcasecmp(env, "dgpu") == 0) {
+    return WP_GPU_MODE_DISCRETE;
+  }
+  if (strcasecmp(env, "integrated") == 0 || strcasecmp(env, "igpu") == 0) {
+    return WP_GPU_MODE_INTEGRATED;
+  }
+  if (strcasecmp(env, "portal") == 0 || strcasecmp(env, "auto") == 0) {
+    return WP_GPU_MODE_PORTAL;
+  }
+  WP_LOG("unrecognized WALLPIPER_GPU=\"%s\" (expected discrete, integrated, "
+         "or portal); defaulting to discrete",
+         env);
+  return WP_GPU_MODE_DISCRETE;
+}
+
+static const char *gpu_mode_name(wp_gpu_mode_t mode) {
+  switch (mode) {
+  case WP_GPU_MODE_DISCRETE:
+    return "discrete";
+  case WP_GPU_MODE_INTEGRATED:
+    return "integrated";
+  case WP_GPU_MODE_PORTAL:
+    return "portal";
+  }
+  return "discrete";
+}
+
 /* best effort */
-static bool query_render_node(VkPhysicalDevice pd,
-                              VkPhysicalDeviceDrmPropertiesEXT *out) {
+static void query_device_info(VkPhysicalDevice pd,
+                              VkPhysicalDeviceProperties *out_props,
+                              bool *out_has_props,
+                              VkPhysicalDeviceDrmPropertiesEXT *out_drm,
+                              bool *out_has_drm) {
+  *out_has_props = false;
+  *out_has_drm = false;
+  memset(out_props, 0, sizeof(*out_props));
+  memset(out_drm, 0, sizeof(*out_drm));
+
   wp_instance_data_t inst;
-  if (!instance_lookup(pd, &inst) || !inst.get_physical_device_properties2) {
+  if (!instance_lookup(pd, &inst)) {
+    return;
+  }
+
+  if (inst.get_physical_device_properties2) {
+    out_drm->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 props2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = out_drm,
+    };
+    inst.get_physical_device_properties2(pd, &props2);
+    *out_props = props2.properties;
+    *out_has_props = true;
+    *out_has_drm = out_drm->hasRender != 0;
+  } else if (inst.get_physical_device_properties) {
+    inst.get_physical_device_properties(pd, out_props);
+    *out_has_props = true;
+  }
+}
+
+static bool select_preferred_physical_device(const char *caller,
+                                             const VkPhysicalDevice *devices,
+                                             uint32_t count,
+                                             uint32_t *out_index) {
+  int64_t explicit_major = 0, explicit_minor = 0;
+  if (parse_render_node_env("WALLPIPER_CAPTURE_RENDER_NODE", &explicit_major,
+                            &explicit_minor)) {
+    for (uint32_t i = 0; i < count; i++) {
+      VkPhysicalDeviceProperties props;
+      VkPhysicalDeviceDrmPropertiesEXT drm;
+      bool has_props = false, has_drm = false;
+      query_device_info(devices[i], &props, &has_props, &drm, &has_drm);
+      if (!has_drm) {
+        continue;
+      }
+      if (drm.renderMajor == explicit_major &&
+          drm.renderMinor == explicit_minor) {
+        *out_index = i;
+        WP_LOG("%s: restricting target process to "
+               "WALLPIPER_CAPTURE_RENDER_NODE=%lld:%lld (\"%s\", index %u)",
+               caller, (long long)explicit_major, (long long)explicit_minor,
+               has_props ? props.deviceName : "unknown", i);
+        return true;
+      }
+    }
+    WP_LOG("%s: no enumerated device matches "
+           "WALLPIPER_CAPTURE_RENDER_NODE=%lld:%lld, leaving order unchanged",
+           caller, (long long)explicit_major, (long long)explicit_minor);
     return false;
   }
-  memset(out, 0, sizeof(*out));
-  out->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
-  VkPhysicalDeviceProperties2 props2 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-      .pNext = out,
-  };
-  inst.get_physical_device_properties2(pd, &props2);
-  return out->hasRender;
+
+  wp_gpu_mode_t mode = parse_gpu_mode();
+  int64_t portal_major = 0, portal_minor = 0;
+  bool has_portal_node = parse_render_node_env("WALLPIPER_PORTAL_RENDER_NODE",
+                                               &portal_major, &portal_minor);
+
+  if (mode == WP_GPU_MODE_DISCRETE || mode == WP_GPU_MODE_INTEGRATED) {
+    VkPhysicalDeviceType want_type =
+        (mode == WP_GPU_MODE_DISCRETE) ? VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                                       : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    uint32_t first_match = UINT32_MAX;
+    VkPhysicalDeviceProperties first_props;
+    memset(&first_props, 0, sizeof(first_props));
+    for (uint32_t i = 0; i < count; i++) {
+      VkPhysicalDeviceProperties props;
+      VkPhysicalDeviceDrmPropertiesEXT drm;
+      bool has_props = false, has_drm = false;
+      query_device_info(devices[i], &props, &has_props, &drm, &has_drm);
+      if (!has_props || props.deviceType != want_type) {
+        continue;
+      }
+      if (has_portal_node && has_drm && drm.renderMajor == portal_major &&
+          drm.renderMinor == portal_minor) {
+        *out_index = i;
+        WP_LOG("%s: restricting target process to %s GPU \"%s\" "
+               "(matches portal render node %lld:%lld, index %u)",
+               caller, gpu_mode_name(mode), props.deviceName,
+               (long long)portal_major, (long long)portal_minor, i);
+        return true;
+      }
+      if (first_match == UINT32_MAX) {
+        first_match = i;
+        first_props = props;
+      }
+    }
+    if (first_match != UINT32_MAX) {
+      *out_index = first_match;
+      WP_LOG("%s: restricting target process to %s GPU \"%s\" (index %u)",
+             caller, gpu_mode_name(mode), first_props.deviceName, first_match);
+      return true;
+    }
+    WP_LOG("%s: no %s GPU found; falling back to portal render node", caller,
+           gpu_mode_name(mode));
+  }
+
+  if (has_portal_node) {
+    for (uint32_t i = 0; i < count; i++) {
+      VkPhysicalDeviceProperties props;
+      VkPhysicalDeviceDrmPropertiesEXT drm;
+      bool has_props = false, has_drm = false;
+      query_device_info(devices[i], &props, &has_props, &drm, &has_drm);
+      if (!has_drm) {
+        continue;
+      }
+      if (drm.renderMajor == portal_major && drm.renderMinor == portal_minor) {
+        *out_index = i;
+        WP_LOG("%s: restricting target process to portal render node "
+               "%lld:%lld (\"%s\", index %u)",
+               caller, (long long)portal_major, (long long)portal_minor,
+               has_props ? props.deviceName : "unknown", i);
+        return true;
+      }
+    }
+    WP_LOG("%s: no enumerated device matches portal render node %lld:%lld, "
+           "leaving order unchanged",
+           caller, (long long)portal_major, (long long)portal_minor);
+  }
+  return false;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -273,34 +428,12 @@ wp_EnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysicalDeviceCount,
     return res;
   }
 
-  int64_t want_major = 0, want_minor = 0;
-  if (!parse_preferred_render_node(&want_major, &want_minor)) {
-    return res;
-  }
-
-  uint32_t count = *pPhysicalDeviceCount;
-  bool found_preferred = false;
-  for (uint32_t i = 0; i < count; i++) {
-    VkPhysicalDeviceDrmPropertiesEXT drm;
-    if (!query_render_node(pPhysicalDevices[i], &drm)) {
-      continue;
-    }
-    if (drm.renderMajor != want_major || drm.renderMinor != want_minor) {
-      continue;
-    }
-    pPhysicalDevices[0] = pPhysicalDevices[i];
+  uint32_t chosen = 0;
+  if (select_preferred_physical_device("enumerate_physical_devices",
+                                       pPhysicalDevices, *pPhysicalDeviceCount,
+                                       &chosen)) {
+    pPhysicalDevices[0] = pPhysicalDevices[chosen];
     *pPhysicalDeviceCount = 1;
-    found_preferred = true;
-    WP_LOG("enumerate_physical_devices: restricting target process to "
-           "render node %lld:%lld (was index %u)",
-           (long long)want_major, (long long)want_minor, i);
-    break;
-  }
-
-  if (!found_preferred) {
-    WP_LOG("enumerate_physical_devices: no enumerated device matches "
-           "WALLPIPER_CAPTURE_RENDER_NODE=%lld:%lld, leaving order unchanged",
-           (long long)want_major, (long long)want_minor);
   }
   return res;
 }
@@ -322,40 +455,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL wp_EnumeratePhysicalDeviceGroups(
     return res;
   }
 
-  int64_t want_major = 0, want_minor = 0;
-  if (!parse_preferred_render_node(&want_major, &want_minor)) {
-    return res;
-  }
-
+  VkPhysicalDevice flat[64];
+  uint32_t flat_group[64];
+  uint32_t flat_count = 0;
   uint32_t count = *pPhysicalDeviceGroupCount;
-  bool found_preferred = false;
-  for (uint32_t i = 0; i < count && !found_preferred; i++) {
+  for (uint32_t i = 0; i < count && flat_count < 64; i++) {
     VkPhysicalDeviceGroupProperties *group = &pPhysicalDeviceGroupProperties[i];
-    for (uint32_t d = 0; d < group->physicalDeviceCount; d++) {
-      VkPhysicalDeviceDrmPropertiesEXT drm;
-      if (!query_render_node(group->physicalDevices[d], &drm)) {
-        continue;
-      }
-      if (drm.renderMajor != want_major || drm.renderMinor != want_minor) {
-        continue;
-      }
-      VkPhysicalDevice matched = group->physicalDevices[d];
-      pPhysicalDeviceGroupProperties[0] = *group;
-      pPhysicalDeviceGroupProperties[0].physicalDeviceCount = 1;
-      pPhysicalDeviceGroupProperties[0].physicalDevices[0] = matched;
-      *pPhysicalDeviceGroupCount = 1;
-      found_preferred = true;
-      WP_LOG("enumerate_physical_device_groups: restricting target process "
-             "to render node %lld:%lld (was group index %u)",
-             (long long)want_major, (long long)want_minor, i);
-      break;
+    for (uint32_t d = 0; d < group->physicalDeviceCount && flat_count < 64;
+         d++) {
+      flat[flat_count] = group->physicalDevices[d];
+      flat_group[flat_count] = i;
+      flat_count++;
     }
   }
 
-  if (!found_preferred) {
-    WP_LOG("enumerate_physical_device_groups: no group matches "
-           "WALLPIPER_CAPTURE_RENDER_NODE=%lld:%lld, leaving order unchanged",
-           (long long)want_major, (long long)want_minor);
+  uint32_t chosen = 0;
+  if (select_preferred_physical_device("enumerate_physical_device_groups", flat,
+                                       flat_count, &chosen)) {
+    uint32_t g = flat_group[chosen];
+    VkPhysicalDevice matched = flat[chosen];
+    pPhysicalDeviceGroupProperties[0] = pPhysicalDeviceGroupProperties[g];
+    pPhysicalDeviceGroupProperties[0].physicalDeviceCount = 1;
+    pPhysicalDeviceGroupProperties[0].physicalDevices[0] = matched;
+    *pPhysicalDeviceGroupCount = 1;
   }
   return res;
 }
@@ -581,18 +703,29 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
     return res;
   }
 
-  if (wp_capture_is_target_process() && have_instance &&
-      inst.get_physical_device_properties) {
-    VkPhysicalDeviceDrmPropertiesEXT drm;
-    bool has_render_node = query_render_node(physicalDevice, &drm);
+  bool cross_gpu = false;
+  if (wp_capture_is_target_process() && have_instance) {
     VkPhysicalDeviceProperties props;
-    inst.get_physical_device_properties(physicalDevice, &props);
-    if (has_render_node) {
+    VkPhysicalDeviceDrmPropertiesEXT drm;
+    bool has_props = false, has_render_node = false;
+    query_device_info(physicalDevice, &props, &has_props, &drm,
+                      &has_render_node);
+
+    int64_t portal_major = 0, portal_minor = 0;
+    bool has_portal_node = parse_render_node_env("WALLPIPER_PORTAL_RENDER_NODE",
+                                                 &portal_major, &portal_minor);
+    if (has_render_node && has_portal_node &&
+        (drm.renderMajor != portal_major || drm.renderMinor != portal_minor)) {
+      cross_gpu = true;
+    }
+
+    if (has_props && has_render_node) {
       WP_LOG("create_device: physical device \"%s\" (vendor=0x%04x "
-             "device=0x%04x) render node=%" PRId64 ":%" PRId64,
+             "device=0x%04x) render node=%" PRId64 ":%" PRId64 "%s",
              props.deviceName, props.vendorID, props.deviceID, drm.renderMajor,
-             drm.renderMinor);
-    } else {
+             drm.renderMinor,
+             cross_gpu ? " (cross-GPU capture: linear sysmem)" : "");
+    } else if (has_props) {
       WP_LOG("create_device: physical device \"%s\" (vendor=0x%04x "
              "device=0x%04x) render node unavailable "
              "(no VK_EXT_physical_device_drm)",
@@ -601,7 +734,7 @@ VKAPI_ATTR VkResult VKAPI_CALL wp_CreateDevice(
   }
 
   wp_device_data_t *data =
-      wp_device_data_create(*pDevice, physicalDevice, next_gdpa);
+      wp_device_data_create(*pDevice, physicalDevice, next_gdpa, cross_gpu);
   if (!data) {
     return VK_ERROR_OUT_OF_HOST_MEMORY;
   }
