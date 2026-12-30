@@ -155,7 +155,7 @@ static uint32_t compute_candidate_modifiers(wp_device_data_t *dd,
                                  .pNext = &modifier_list2};
   wp_instance_get_format_properties2(dd->physical_device, format, &props2b);
 
-  const bool force_linear = wp_force_linear_modifier();
+  const bool force_linear = dd->cross_gpu || wp_force_linear_modifier();
   uint32_t n = 0;
   bool linear_usable = false;
   for (uint32_t i = 0; i < count && n < max_out; i++) {
@@ -172,13 +172,14 @@ static uint32_t compute_candidate_modifiers(wp_device_data_t *dd,
 
   if (force_linear && linear_usable) {
     out[0] = DRM_FORMAT_MOD_LINEAR;
-    WP_LOG("WALLPIPER_FORCE_LINEAR set: restricting capture image to "
-           "DRM_FORMAT_MOD_LINEAR");
+    WP_LOG("%s: restricting capture image to DRM_FORMAT_MOD_LINEAR",
+           dd->cross_gpu ? "cross-GPU capture" : "WALLPIPER_FORCE_LINEAR set");
     return 1;
   }
   if (force_linear) {
-    WP_LOG("WALLPIPER_FORCE_LINEAR set but no usable linear modifier is "
-           "advertised for this format; keeping %u tiled candidate(s)",
+    WP_LOG("%s but no usable linear modifier is advertised for this format; "
+           "keeping %u tiled candidate(s)",
+           dd->cross_gpu ? "cross-GPU capture" : "WALLPIPER_FORCE_LINEAR set",
            n);
   }
   return n;
@@ -241,17 +242,55 @@ static bool create_capture_slot(wp_device_data_t *dd, VkFormat format,
   VkMemoryRequirements mem_req;
   dd->get_image_memory_requirements(dd->device, image, &mem_req);
 
-  uint32_t mem_type_index;
-  if (!wp_instance_find_memory_type(dd, mem_req.memoryTypeBits,
-                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                    &mem_type_index)) {
+  uint32_t mem_type_index = 0;
+  bool found_mem = false;
+  if (dd->cross_gpu) {
+    /*
+     * Cross-GPU DMA-BUF export must live in host system memory rather than
+     * discrete VRAM: importing discrete VRAM (DEVICE_LOCAL) into another GPU's
+     * DRM driver (e.g. NVIDIA VRAM -> amdgpu) fails command submission and
+     * resets the compositor's GL context.
+     */
+    found_mem = wp_instance_find_memory_type_ex(
+        dd, mem_req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mem_type_index);
+    if (!found_mem) {
+      found_mem = wp_instance_find_memory_type_ex(
+          dd, mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mem_type_index);
+    }
+    if (!found_mem) {
+      found_mem = wp_instance_find_memory_type_ex(
+          dd, mem_req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+          &mem_type_index);
+    }
+    if (!found_mem) {
+      WP_LOG("cross-GPU capture: no non-DEVICE_LOCAL memory type available, "
+             "falling back to DEVICE_LOCAL");
+      found_mem = wp_instance_find_memory_type(
+          dd, mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+          &mem_type_index);
+    }
+  } else {
+    found_mem = wp_instance_find_memory_type(
+        dd, mem_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        &mem_type_index);
+  }
+  if (!found_mem) {
     WP_LOG("no suitable memory type found for capture image");
     dd->destroy_image(dd->device, image, NULL);
     return false;
   }
 
+  VkMemoryDedicatedAllocateInfo dedicated_alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = image,
+  };
   VkExportMemoryAllocateInfo export_alloc_info = {
       .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+      .pNext = &dedicated_alloc_info,
       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
   };
   VkMemoryAllocateInfo alloc_info = {
@@ -325,30 +364,32 @@ static bool create_capture_slot(wp_device_data_t *dd, VkFormat format,
     return false;
   }
 
-  VkExportSemaphoreCreateInfo export_semaphore_info = {
-      .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
-      .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-  };
-  VkSemaphoreCreateInfo semaphore_info = {
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-      .pNext = &export_semaphore_info,
-  };
-  VkSemaphore ready_semaphore;
-  if (dd->create_semaphore(dd->device, &semaphore_info, NULL,
-                           &ready_semaphore) != VK_SUCCESS) {
-    WP_LOG("create_semaphore (export) failed");
-    dd->destroy_fence(dd->device, fence, NULL);
-    dd->destroy_command_pool(dd->device, pool, NULL);
-    dd->destroy_image(dd->device, image, NULL);
-    dd->free_memory(dd->device, memory, NULL);
-    return false;
+  VkSemaphore ready_semaphore = VK_NULL_HANDLE;
+  if (!dd->cross_gpu) {
+    VkExportSemaphoreCreateInfo export_semaphore_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkSemaphoreCreateInfo semaphore_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &export_semaphore_info,
+    };
+    if (dd->create_semaphore(dd->device, &semaphore_info, NULL,
+                             &ready_semaphore) != VK_SUCCESS) {
+      WP_LOG("create_semaphore (export) failed");
+      dd->destroy_fence(dd->device, fence, NULL);
+      dd->destroy_command_pool(dd->device, pool, NULL);
+      dd->destroy_image(dd->device, image, NULL);
+      dd->free_memory(dd->device, memory, NULL);
+      return false;
+    }
   }
 
   WP_LOG("capture slot created: image=%llu memory=%llu %ux%u format=%d "
-         "stride=%u modifier=%llu queue_family=%u",
+         "stride=%u modifier=%llu mem_type=%u queue_family=%u cross_gpu=%d",
          (unsigned long long)image, (unsigned long long)memory, extent.width,
          extent.height, (int)format, stride, (unsigned long long)modifier,
-         queue_family_index);
+         mem_type_index, queue_family_index, dd->cross_gpu ? 1 : 0);
 
   memset(out, 0, sizeof(*out));
   out->in_use = true;
@@ -373,7 +414,9 @@ static void destroy_capture_slot(wp_device_data_t *dd,
     dd->wait_for_fences(dd->device, 1, &slot->fence, VK_TRUE,
                         WP_SLOT_FENCE_TIMEOUT_NS);
   }
-  dd->destroy_semaphore(dd->device, slot->ready_semaphore, NULL);
+  if (slot->ready_semaphore != VK_NULL_HANDLE) {
+    dd->destroy_semaphore(dd->device, slot->ready_semaphore, NULL);
+  }
   dd->destroy_fence(dd->device, slot->fence, NULL);
   dd->destroy_command_pool(dd->device, slot->pool, NULL);
   dd->destroy_image(dd->device, slot->image, NULL);
@@ -500,8 +543,8 @@ static bool record_and_submit_copy(wp_device_data_t *dd, VkQueue queue,
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .commandBufferCount = 1,
       .pCommandBuffers = &cmd,
-      .signalSemaphoreCount = 1,
-      .pSignalSemaphores = &slot->ready_semaphore,
+      .signalSemaphoreCount = dd->cross_gpu ? 0 : 1,
+      .pSignalSemaphores = dd->cross_gpu ? NULL : &slot->ready_semaphore,
   };
   if (dd->queue_submit(queue, 1, &submit_info, slot->fence) != VK_SUCCESS) {
     WP_LOG("queue_submit failed");
@@ -870,6 +913,24 @@ void wp_capture_and_notify(wp_device_data_t *dd, VkQueue queue,
 
   slot->ownership = WP_SLOT_RELEASED_TO_FOREIGN;
   slot->fence_pending = true;
+  if (dd->cross_gpu) {
+    /*
+     * Foreign EGL/Vulkan drivers (e.g. radeonsi importing an NVIDIA sync_fd)
+     * may reject cross-driver sync_fd fences. Wait for the copy into system
+     * memory to finish here and hand the portal a completed buffer with
+     * sync_fd = -1.
+     */
+    VkResult wait_res = dd->wait_for_fences(
+        dd->device, 1, &slot->fence, VK_TRUE, WP_CROSS_GPU_FENCE_TIMEOUT_NS);
+    if (wait_res == VK_SUCCESS) {
+      slot->fence_pending = false;
+    } else {
+      pthread_mutex_unlock(&dd->swapchains_mutex);
+      WP_LOG("capture: cross-GPU fence wait failed (%d), skipping frame",
+             (int)wait_res);
+      return;
+    }
+  }
   /* also after the portal restarted (or recreated its socket): it no longer
    * knows the buffers, and the swapchain won't announce them again */
   bool need_buf_msg =
@@ -890,17 +951,19 @@ void wp_capture_and_notify(wp_device_data_t *dd, VkQueue queue,
   int32_t geom_x = 0, geom_y = 0;
   bool has_geometry = get_channel_geometry(wire_channel, &geom_x, &geom_y);
 
-  VkSemaphoreGetFdInfoKHR sync_get_fd_info = {
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-      .semaphore = ready_semaphore,
-      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-  };
   int sync_fd = -1;
-  VkResult sync_res =
-      dd->real_get_semaphore_fd_khr(dd->device, &sync_get_fd_info, &sync_fd);
-  if (sync_res != VK_SUCCESS) {
-    WP_LOG("vkGetSemaphoreFdKHR failed, consumer will sample unsynchronized");
-    sync_fd = -1;
+  if (!dd->cross_gpu) {
+    VkSemaphoreGetFdInfoKHR sync_get_fd_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+        .semaphore = ready_semaphore,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkResult sync_res =
+        dd->real_get_semaphore_fd_khr(dd->device, &sync_get_fd_info, &sync_fd);
+    if (sync_res != VK_SUCCESS) {
+      WP_LOG("vkGetSemaphoreFdKHR failed, consumer will sample unsynchronized");
+      sync_fd = -1;
+    }
   }
 
   if (need_buf_msg) {
