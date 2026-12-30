@@ -62,6 +62,17 @@ static void ensure_egl_funcs(void) {
         (EglClientWaitSyncKHRFunc)eglGetProcAddress("eglClientWaitSyncKHR");
 }
 
+EGLDisplay wallpiper_egl_get_display(CoglContext *cogl_context) {
+#if WALLPIPER_MUTTER_API >= 51
+  CoglRenderer *renderer = cogl_context_get_renderer(cogl_context);
+  if (!COGL_IS_RENDERER_EGL(renderer))
+    return EGL_NO_DISPLAY;
+  return cogl_renderer_egl_get_edisplay(COGL_RENDERER_EGL(renderer));
+#else
+  return cogl_context_get_egl_display(cogl_context);
+#endif
+}
+
 void wallpiper_egl_wait_sync_fd(EGLDisplay egl_display, int sync_fd) {
   if (sync_fd < 0)
     return;

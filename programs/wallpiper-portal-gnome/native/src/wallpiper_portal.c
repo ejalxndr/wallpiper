@@ -25,6 +25,7 @@
 #include "actor_stacking.h"
 #include "capture_listener.h"
 #include "ctl_listener.h"
+#include "egl_import.h"
 #include "error.h"
 #include "monitor_geometry.h"
 #include "mutter_private.h"
@@ -96,7 +97,7 @@ gboolean wallpiper_portal_start(GObject *backend_obj, GObject *parent_obj,
   MetaBackend *backend = META_BACKEND(backend_obj);
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend(backend);
   CoglContext *cogl_context = clutter_backend_get_cogl_context(clutter_backend);
-  EGLDisplay egl_display = cogl_context_get_egl_display(cogl_context);
+  EGLDisplay egl_display = wallpiper_egl_get_display(cogl_context);
 
   if (!egl_display) {
     g_set_error(error, WALLPIPER_ERROR, 0,

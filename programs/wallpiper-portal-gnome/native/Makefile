@@ -26,10 +26,11 @@ GIR_SCANNER ?= g-ir-scanner
 GIR_COMPILER ?= g-ir-compiler
 CSTD_FLAGS ?= -std=gnu11 -Os -Wall -Wextra -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
 
-MUTTER_PKGS := libmutter-18 mutter-cogl-18 mutter-clutter-18 gobject-2.0 gio-unix-2.0 gbm egl libdrm xrandr x11 gdk-pixbuf-2.0
+MUTTER_API ?= $(or $(firstword $(foreach v,51 18,$(shell pkg-config --exists libmutter-$(v) && echo $(v)))),51)
+MUTTER_PKGS := libmutter-$(MUTTER_API) mutter-cogl-$(MUTTER_API) mutter-clutter-$(MUTTER_API) gobject-2.0 gio-unix-2.0 gbm egl libdrm xrandr x11 gdk-pixbuf-2.0
 GI_PKGS := $(MUTTER_PKGS) gobject-introspection-1.0
 
-LIB_CFLAGS := $(CSTD_FLAGS) -fPIC -Iinclude -I../../../include $(shell pkg-config --cflags $(GI_PKGS))
+LIB_CFLAGS := $(CSTD_FLAGS) -fPIC -Iinclude -I../../../include -DWALLPIPER_MUTTER_API=$(MUTTER_API) $(shell pkg-config --cflags $(GI_PKGS))
 LIB_LIBS := $(shell pkg-config --libs $(MUTTER_PKGS)) -lpthread
 
 TEST_PRODUCER_CFLAGS := $(CSTD_FLAGS) $(shell pkg-config --cflags gbm libdrm)
@@ -38,7 +39,7 @@ TEST_PRODUCER_LIBS := $(shell pkg-config --libs gbm libdrm)
 GI_EXTRA_LIBS := $(shell pkg-config --libs $(GI_PKGS) | tr ' ' '\n' | sed -n 's/^-l//p')
 GI_EXTRA_LIB_DIRS := $(shell pkg-config --libs $(GI_PKGS) | tr ' ' '\n' | grep '^-L')
 GI_INCLUDE_PATH := $(shell pkg-config --variable=girdir gobject-introspection-1.0)
-MUTTER_GIR_DIR := $(shell pkg-config --variable=girdir libmutter-18)
+MUTTER_GIR_DIR := $(shell pkg-config --variable=girdir libmutter-$(MUTTER_API))
 
 PREFIX ?= /usr
 LIBDIR ?= $(PREFIX)/lib

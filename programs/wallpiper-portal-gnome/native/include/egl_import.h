@@ -29,6 +29,7 @@
 #include <EGL/eglext.h>
 
 G_BEGIN_DECLS
+EGLDisplay wallpiper_egl_get_display(CoglContext *cogl_context);
 void wallpiper_egl_wait_sync_fd(EGLDisplay egl_display, int sync_fd);
 CoglTexture *wallpiper_egl_import_dmabuf(CoglContext *cogl_context,
                                          EGLDisplay egl_display, int fd,

@@ -112,7 +112,7 @@ gboolean wallpiper_place_test_actor(GObject *backend_obj, GObject *parent_obj,
   MetaBackend *backend = META_BACKEND(backend_obj);
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend(backend);
   CoglContext *cogl_context = clutter_backend_get_cogl_context(clutter_backend);
-  EGLDisplay egl_display = cogl_context_get_egl_display(cogl_context);
+  EGLDisplay egl_display = wallpiper_egl_get_display(cogl_context);
 
   g_message("wallpiper-gnome: got cogl_context=%p egl_display=%p",
             (void *)cogl_context, (void *)egl_display);
