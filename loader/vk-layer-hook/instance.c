@@ -250,7 +250,7 @@ static bool parse_render_node_env(const char *env_name, int64_t *out_major,
 static wp_gpu_mode_t parse_gpu_mode(void) {
   const char *env = getenv("WALLPIPER_GPU");
   if (!env || !env[0]) {
-    return WP_GPU_MODE_DISCRETE;
+    return WP_GPU_MODE_PORTAL;
   }
   if (strcasecmp(env, "discrete") == 0 || strcasecmp(env, "dedicated") == 0 ||
       strcasecmp(env, "dgpu") == 0) {
@@ -263,9 +263,9 @@ static wp_gpu_mode_t parse_gpu_mode(void) {
     return WP_GPU_MODE_PORTAL;
   }
   WP_LOG("unrecognized WALLPIPER_GPU=\"%s\" (expected discrete, integrated, "
-         "or portal); defaulting to discrete",
+         "or portal); defaulting to portal",
          env);
-  return WP_GPU_MODE_DISCRETE;
+  return WP_GPU_MODE_PORTAL;
 }
 
 static const char *gpu_mode_name(wp_gpu_mode_t mode) {

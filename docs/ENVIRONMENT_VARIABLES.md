@@ -30,7 +30,7 @@ layer's search path, tracked renderer PIDs, etc.
 **DESCRIPTION**: Directory used for state that should persist across reboots.
 
 ## WALLPIPER_GPU
-**DEFAULT**: `discrete`
+**DEFAULT**: `portal`
 
 **DESCRIPTION**: Which GPU Wallpaper Engine's renderer should run on. On hybrid-GPU systems where the
 desktop compositor/portal runs on a different GPU, cross-GPU DMA-BUF capture is handled automatically

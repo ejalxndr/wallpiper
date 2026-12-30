@@ -219,7 +219,7 @@ static void print_help(void) {
       "reboots.\n"
       "\n"
       "  WALLPIPER_GPU\n"
-      "      default: discrete\n"
+      "      default: portal\n"
       "      brief:   Which GPU Wallpaper Engine's renderer should run on.\n"
       "               Cross-GPU DMA-BUF capture is handled automatically when\n"
       "               the renderer GPU differs from the portal's GPU. Falls\n"

@@ -418,7 +418,7 @@ void wp_renderer_spawn(void) {
   } else {
     const char *gpu_mode = getenv("WALLPIPER_GPU");
     printf("renderer gpu: %s\n",
-           (gpu_mode && gpu_mode[0]) ? gpu_mode : "discrete (default)");
+           (gpu_mode && gpu_mode[0]) ? gpu_mode : "portal (default)");
   }
 
   char we_exe[1024];
