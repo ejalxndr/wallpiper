@@ -31,7 +31,9 @@
 #include <QCursor>
 #include <QDateTime>
 #include <QDebug>
+#include <QEvent>
 #include <QGuiApplication>
+#include <QMouseEvent>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QTimer>
@@ -40,6 +42,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -126,8 +129,7 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
   connect(m_captureSocket, &CaptureSocket::frameReceived, this,
           [this](quint32 slot, int syncFd) {
             uint32_t channel = slot / kCaptureSlotCount;
-            m_channelLastFrameMs[channel] =
-                QDateTime::currentMSecsSinceEpoch();
+            m_channelLastFrameMs[channel] = QDateTime::currentMSecsSinceEpoch();
             if (WallpaperCaptureItem *item = channelItem(channel)) {
               item->stageFrame(slot, syncFd);
             } else {
@@ -155,6 +157,12 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
       [this]() -> std::optional<WallpiperProtocol::CtlResponseCursorPos> {
         std::lock_guard<std::mutex> lock(m_cursorMutex);
         return m_cursorPos;
+      });
+  m_ctlListener->setCursorButtonsProvider(
+      [this]() -> std::optional<WallpiperProtocol::CtlResponseCursorButtons> {
+        return WallpiperProtocol::CtlResponseCursorButtons{
+            m_mouseButtons.load(), m_leftPressSeq.load(),
+            m_leftReleaseSeq.load()};
       });
   m_ctlListener->setGeometryProvider(
       [this]() -> std::optional<WallpiperProtocol::MonitorGeometry> {
@@ -355,11 +363,17 @@ void CaptureCoordinator::registerItem(WallpaperCaptureItem *item) {
     return;
   }
   m_items.push_back(item);
-  /* native videos are assigned by screen position */
+  /* native videos are assigned by screen position; desktop windows are also
+   * filtered so left clicks on the desktop reach interactive wallpapers */
   auto watchScreen = [this](QQuickWindow *window) {
     if (window) {
       connect(window, &QWindow::screenChanged, this,
               &CaptureCoordinator::applyNativeVideos, Qt::UniqueConnection);
+      if (m_watchedWindows.insert(window).second) {
+        window->installEventFilter(this);
+        connect(window, &QObject::destroyed, this,
+                [this, window]() { m_watchedWindows.erase(window); });
+      }
     }
     applyNativeVideos();
   };
@@ -391,6 +405,39 @@ void CaptureCoordinator::unregisterItem(WallpaperCaptureItem *item) {
   if (m_items.empty()) {
     teardownSockets();
   }
+}
+
+bool CaptureCoordinator::eventFilter(QObject *watched, QEvent *event) {
+  if (event) {
+    switch (event->type()) {
+    case QEvent::MouseButtonPress: {
+      auto *me = static_cast<QMouseEvent *>(event);
+      if (me->button() == Qt::LeftButton) {
+        sampleCursor();
+        m_mouseButtons.fetch_or(1u);
+        m_leftPressSeq.fetch_add(1u);
+      }
+      break;
+    }
+    case QEvent::MouseButtonRelease: {
+      auto *me = static_cast<QMouseEvent *>(event);
+      if (me->button() == Qt::LeftButton) {
+        sampleCursor();
+        m_mouseButtons.fetch_and(~1u);
+        m_leftReleaseSeq.fetch_add(1u);
+      }
+      break;
+    }
+    case QEvent::UngrabMouse:
+      if (m_mouseButtons.fetch_and(~1u) & 1u) {
+        m_leftReleaseSeq.fetch_add(1u);
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  return QObject::eventFilter(watched, event);
 }
 
 void CaptureCoordinator::reevaluateActiveItem() {
@@ -448,11 +495,42 @@ CaptureCoordinator::claimItemByOutputName(uint32_t channel,
   return nullptr;
 }
 
+bool CaptureCoordinator::itemMatchesSize(
+    WallpaperCaptureItem *item, quint32 width, quint32 height,
+    const std::optional<QString> &x11Name) const {
+  QQuickWindow *win = item ? item->window() : nullptr;
+  QScreen *screen = win ? win->screen() : nullptr;
+  if (x11Name && screen && screen->name() == *x11Name) {
+    return true;
+  }
+  std::optional<WallpiperProtocol::MonitorGeometry> geometry =
+      item ? item->currentGeometry() : std::nullopt;
+  if (!geometry) {
+    return false;
+  }
+  if (win && win->devicePixelRatio() > 0.0) {
+    double dpr = win->devicePixelRatio();
+    auto physW =
+        static_cast<uint32_t>(std::lround(geometry->logicalWidth * dpr));
+    auto physH =
+        static_cast<uint32_t>(std::lround(geometry->logicalHeight * dpr));
+    if (nearlyEqual(physW, width) && nearlyEqual(physH, height)) {
+      return true;
+    }
+  }
+  WallpiperProtocol::MonitorGeometry predicted =
+      predictedXWaylandRect(*geometry, xwaylandGlobalScale());
+  return nearlyEqual(predicted.width, width) &&
+         nearlyEqual(predicted.height, height);
+}
+
 WallpaperCaptureItem *CaptureCoordinator::claimItemForSize(uint32_t channel,
                                                            quint32 width,
-                                                           quint32 height) {
-  if (auto name = x11OutputForSize(width, height)) {
-    if (WallpaperCaptureItem *item = claimItemByOutputName(channel, *name)) {
+                                                           quint32 height,
+                                                           bool allowTakeover) {
+  std::optional<QString> x11Name = x11OutputForSize(width, height);
+  if (x11Name) {
+    if (WallpaperCaptureItem *item = claimItemByOutputName(channel, *x11Name)) {
       return item;
     }
   }
@@ -469,26 +547,67 @@ WallpaperCaptureItem *CaptureCoordinator::claimItemForSize(uint32_t channel,
     if (alreadyClaimed) {
       continue;
     }
-    std::optional<WallpiperProtocol::MonitorGeometry> geometry =
-        item->currentGeometry();
-    if (!geometry) {
-      continue;
-    }
-    WallpiperProtocol::MonitorGeometry predicted =
-        predictedXWaylandRect(*geometry, globalScale);
-    if (nearlyEqual(predicted.width, width) &&
-        nearlyEqual(predicted.height, height)) {
+    if (itemMatchesSize(item, width, height, x11Name)) {
       m_channelItems[channel] = item;
       QScreen *screen = item->window() ? item->window()->screen() : nullptr;
       qInfo() << "[coordinator] channel" << channel << "bound to screen"
               << (screen ? screen->name() : QStringLiteral("<unknown>"))
-              << "for stream" << width << "x" << height << "(predicted"
-              << predicted.width << "x" << predicted.height
-              << "at XWayland scale" << globalScale << ")";
+              << "for stream" << width << "x" << height << "(XWayland scale"
+              << globalScale << ")";
       return item;
     }
   }
-  return nullptr;
+
+  /* Without X11 window geometry (e.g. PROTON_ENABLE_WAYLAND=1), switching
+   * renderers (scene <-> web) can open a new wire channel while the old
+   * channel still holds the screen binding. Let the new stream take over the
+   * matching screen whose existing channel is oldest. */
+  if (!allowTakeover) {
+    return nullptr;
+  }
+
+  WallpaperCaptureItem *takeoverItem = nullptr;
+  qint64 oldestFrameMs = std::numeric_limits<qint64>::max();
+  for (auto *item : m_items) {
+    if (!itemMatchesSize(item, width, height, x11Name)) {
+      continue;
+    }
+    qint64 itemLastFrameMs = 0;
+    bool hasOtherOwner = false;
+    for (const auto &[boundChannel, boundItem] : m_channelItems) {
+      if (boundItem == item && boundChannel != channel) {
+        hasOtherOwner = true;
+        auto it = m_channelLastFrameMs.find(boundChannel);
+        if (it != m_channelLastFrameMs.end()) {
+          itemLastFrameMs = std::max(itemLastFrameMs, it->second);
+        }
+      }
+    }
+    if (hasOtherOwner && (!takeoverItem || itemLastFrameMs < oldestFrameMs)) {
+      takeoverItem = item;
+      oldestFrameMs = itemLastFrameMs;
+    }
+  }
+
+  if (!takeoverItem) {
+    return nullptr;
+  }
+
+  for (auto it = m_channelItems.begin(); it != m_channelItems.end();) {
+    if (it->first == channel || it->second == takeoverItem) {
+      it = m_channelItems.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  m_channelItems[channel] = takeoverItem;
+
+  QScreen *screen =
+      takeoverItem->window() ? takeoverItem->window()->screen() : nullptr;
+  qInfo() << "[coordinator] channel" << channel << "took over screen"
+          << (screen ? screen->name() : QStringLiteral("<unknown>"))
+          << "for stream" << width << "x" << height;
+  return takeoverItem;
 }
 
 WallpaperCaptureItem *CaptureCoordinator::itemAtPosition(qint32 x,
@@ -548,7 +667,8 @@ CaptureCoordinator::claimItemForPosition(uint32_t channel, qint32 x, qint32 y) {
 
 WallpaperCaptureItem *
 CaptureCoordinator::claimItem(uint32_t channel, quint32 width, quint32 height,
-                              bool hasGeometry, qint32 geomX, qint32 geomY) {
+                              bool hasGeometry, qint32 geomX, qint32 geomY,
+                              bool allowTakeover) {
   if (hasGeometry) {
     if (WallpaperCaptureItem *item =
             claimItemForPosition(channel, geomX, geomY)) {
@@ -556,9 +676,25 @@ CaptureCoordinator::claimItem(uint32_t channel, quint32 width, quint32 height,
     }
   }
   if (WallpaperCaptureItem *item = channelItem(channel)) {
+    if (allowTakeover && !hasGeometry) {
+      std::optional<QString> x11Name = x11OutputForSize(width, height);
+      if (!itemMatchesSize(item, width, height, x11Name)) {
+        bool fitsOther = false;
+        for (auto *other : m_items) {
+          if (other != item && itemMatchesSize(other, width, height, x11Name)) {
+            fitsOther = true;
+            break;
+          }
+        }
+        if (fitsOther) {
+          m_channelItems.erase(channel);
+          return claimItemForSize(channel, width, height, allowTakeover);
+        }
+      }
+    }
     return item;
   }
-  return claimItemForSize(channel, width, height);
+  return claimItemForSize(channel, width, height, allowTakeover);
 }
 
 void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
@@ -572,17 +708,16 @@ void CaptureCoordinator::handleBuf(quint32 slot, quint32 width, quint32 height,
     if (known != m_knownBufs.end()) {
       ::close(known->second.fd);
     }
-    m_knownBufs[slot] = PendingBuf{width,       height, format,  stride,
-                                   modifier,    hasGeometry, geomX, geomY,
-                                   ::dup(fd), -1};
+    m_knownBufs[slot] =
+        PendingBuf{width,       height, format, stride,    modifier,
+                   hasGeometry, geomX,  geomY,  ::dup(fd), -1};
   }
   m_channelLastFrameMs[channel] = QDateTime::currentMSecsSinceEpoch();
   if (slot % kCaptureSlotCount == 0) {
     qInfo() << "[coordinator] channel" << channel << "buffers" << width << "x"
             << height
-            << (hasGeometry
-                    ? QStringLiteral("at %1,%2").arg(geomX).arg(geomY)
-                    : QStringLiteral("without position"));
+            << (hasGeometry ? QStringLiteral("at %1,%2").arg(geomX).arg(geomY)
+                            : QStringLiteral("without position"));
   }
   WallpaperCaptureItem *item =
       claimItem(channel, width, height, hasGeometry, geomX, geomY);
@@ -665,7 +800,7 @@ void CaptureCoordinator::restoreChannelsFromKnownBufs() {
     }
     WallpaperCaptureItem *item =
         claimItem(channel, known.width, known.height, known.hasGeometry,
-                  known.geomX, known.geomY);
+                  known.geomX, known.geomY, /*allowTakeover=*/false);
     if (!item) {
       continue;
     }
@@ -677,8 +812,8 @@ void CaptureCoordinator::restoreChannelsFromKnownBufs() {
       }
       int fd = ::dup(buf.fd);
       if (fd >= 0) {
-        item->stageBuf(otherSlot, buf.width, buf.height, buf.format,
-                       buf.stride, buf.modifier, fd, -1);
+        item->stageBuf(otherSlot, buf.width, buf.height, buf.format, buf.stride,
+                       buf.modifier, fd, -1);
       }
     }
     m_loggedDroppedChannels.erase(channel);

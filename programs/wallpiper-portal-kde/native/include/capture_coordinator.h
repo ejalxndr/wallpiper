@@ -38,6 +38,7 @@
 #include <unordered_set>
 #include <vector>
 
+QT_FORWARD_DECLARE_CLASS(QQuickWindow)
 QT_FORWARD_DECLARE_CLASS(QScreen)
 QT_FORWARD_DECLARE_CLASS(QTimer)
 
@@ -58,6 +59,9 @@ public:
   void reevaluateActiveItem();
   bool captureChannel(uint32_t channel, const QString &path, QString &err);
 
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
   explicit CaptureCoordinator(QObject *parent = nullptr);
   ~CaptureCoordinator() override;
@@ -69,13 +73,17 @@ private:
   WallpaperCaptureItem *itemAtPosition(qint32 x, qint32 y) const;
   WallpaperCaptureItem *claimItemForPosition(uint32_t channel, qint32 x,
                                              qint32 y);
+  bool itemMatchesSize(WallpaperCaptureItem *item, quint32 width,
+                       quint32 height,
+                       const std::optional<QString> &x11Name) const;
   WallpaperCaptureItem *claimItemForSize(uint32_t channel, quint32 width,
-                                         quint32 height);
+                                         quint32 height, bool allowTakeover);
   WallpaperCaptureItem *claimItemByOutputName(uint32_t channel,
                                               const QString &name);
   WallpaperCaptureItem *claimItem(uint32_t channel, quint32 width,
                                   quint32 height, bool hasGeometry,
-                                  qint32 geomX, qint32 geomY);
+                                  qint32 geomX, qint32 geomY,
+                                  bool allowTakeover = true);
 
   double screenScale(QScreen *screen, bool *fromWindow = nullptr) const;
   double xwaylandGlobalScale() const;
@@ -92,8 +100,8 @@ private:
   void handleSetDebug(bool enabled);
 
   void handleBuf(quint32 slot, quint32 width, quint32 height, quint32 format,
-                quint32 stride, quint64 modifier, bool hasGeometry,
-                qint32 geomX, qint32 geomY, int fd, int syncFd);
+                 quint32 stride, quint64 modifier, bool hasGeometry,
+                 qint32 geomX, qint32 geomY, int fd, int syncFd);
   void retryPendingBufs();
   void clearPendingBufs();
   void restoreChannelsFromKnownBufs();
@@ -115,6 +123,7 @@ private:
   bool positionTaken(const PendingBuf &buf) const;
 
   std::vector<WallpaperCaptureItem *> m_items;
+  std::unordered_set<QQuickWindow *> m_watchedWindows;
   std::unordered_map<uint32_t, WallpaperCaptureItem *> m_channelItems;
   WallpaperCaptureItem *m_primaryItem = nullptr;
 
@@ -145,6 +154,9 @@ private:
   QTimer *m_pendingRetryTimer = nullptr;
   mutable std::mutex m_cursorMutex;
   WallpiperProtocol::CtlResponseCursorPos m_cursorPos;
+  std::atomic<uint32_t> m_mouseButtons{0};
+  std::atomic<uint32_t> m_leftPressSeq{0};
+  std::atomic<uint32_t> m_leftReleaseSeq{0};
 };
 
 } // namespace WallpiperKde

@@ -72,6 +72,128 @@ static BOOL get_cursor_pos_file_path(char *out, DWORD out_len) {
 
 static volatile LONGLONG g_forwarded_cursor;
 static volatile LONG g_have_forwarded_cursor;
+static volatile LONG g_forwarded_left_down;
+static volatile LONG g_forwarded_left_latch_until;
+
+/* Hold quick clicks long enough for a 25 FPS scene loop polling GetKeyState */
+#define FORWARDED_CLICK_LATCH_MS 45
+
+static BOOL is_forwarded_left_pressed(void) {
+  if (InterlockedCompareExchange(&g_forwarded_left_down, 0, 0) != 0) {
+    return TRUE;
+  }
+  DWORD until =
+      (DWORD)InterlockedCompareExchange(&g_forwarded_left_latch_until, 0, 0);
+  if (until != 0 && (INT32)(until - GetTickCount()) > 0) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+typedef SHORT(WINAPI *GetKeyState_t)(int);
+static GetKeyState_t real_GetKeyState;
+
+static SHORT WINAPI fake_GetKeyState(int nVirtKey) {
+  if (nVirtKey == VK_LBUTTON && is_forwarded_left_pressed()) {
+    return (SHORT)0x8000;
+  }
+  return real_GetKeyState ? real_GetKeyState(nVirtKey) : 0;
+}
+
+/*
+ * Web wallpapers: webwallpaper64.exe hosts a *windowed* CEF browser under our
+ * hidden WorkerW and never receives real mouse input, and WE's own forwarding
+ * (which polls the real cursor inside webwallpaper64.exe) doesn't reach the
+ * page under Wine. Chromium does accept WM_MOUSEMOVE / WM_LBUTTONDOWN /
+ * WM_LBUTTONUP posted to its Chrome_RenderWidgetHostHWND, so post the
+ * forwarded cursor and desktop clicks there directly.
+ * Only touched from cursor_ipc_poll_thread.
+ */
+#define WEB_TARGET_MAX 8
+#define WEB_TARGET_REFRESH_MS 500
+
+static HWND g_web_targets[WEB_TARGET_MAX];
+static int g_web_target_count;
+static DWORD g_web_targets_refreshed_at;
+static BOOL g_web_targets_valid;
+static HWND g_pressed_web_target;
+
+static INT_PTR CALLBACK collect_web_target(HWND hwnd, LPARAM lparam) {
+  (void)lparam;
+  char cls[64];
+  if (g_web_target_count < WEB_TARGET_MAX &&
+      GetClassNameA(hwnd, cls, sizeof(cls)) > 0 &&
+      names_equal(cls, "Chrome_RenderWidgetHostHWND")) {
+    g_web_targets[g_web_target_count++] = hwnd;
+  }
+  return TRUE;
+}
+
+static void refresh_web_targets(void) {
+  DWORD now = GetTickCount();
+  if (g_web_targets_valid &&
+      now - g_web_targets_refreshed_at < WEB_TARGET_REFRESH_MS) {
+    return;
+  }
+  g_web_target_count = 0;
+  if (g_fake_empty_workerw) {
+    EnumChildWindows(g_fake_empty_workerw, collect_web_target, 0);
+  }
+  g_web_targets_refreshed_at = now;
+  g_web_targets_valid = TRUE;
+}
+
+static void forward_cursor_to_web_wallpapers(LONG x, LONG y, UINT32 buttons,
+                                             BOOL moved, BOOL pressed,
+                                             BOOL released) {
+  refresh_web_targets();
+  WPARAM move_wparam = (buttons & 1u) ? MK_LBUTTON : 0;
+  HWND hit_target = NULL;
+  POINT hit_pt = {0, 0};
+
+  for (int i = 0; i < g_web_target_count; i++) {
+    HWND target = g_web_targets[i];
+    POINT pt = {x, y};
+    RECT rc;
+    if (!ScreenToClient(target, &pt) || !GetClientRect(target, &rc)) {
+      g_web_targets_valid = FALSE; /* window went away, rescan next time */
+      if (target == g_pressed_web_target) {
+        g_pressed_web_target = NULL;
+      }
+      continue;
+    }
+    if (pt.x < rc.left || pt.y < rc.top || pt.x >= rc.right ||
+        pt.y >= rc.bottom) {
+      continue;
+    }
+    hit_target = target;
+    hit_pt = pt;
+    break;
+  }
+
+  if (hit_target) {
+    if (moved || pressed) {
+      PostMessageW(hit_target, WM_MOUSEMOVE, move_wparam,
+                   MAKELPARAM(hit_pt.x, hit_pt.y));
+    }
+    if (pressed) {
+      PostMessageW(hit_target, WM_LBUTTONDOWN, MK_LBUTTON,
+                   MAKELPARAM(hit_pt.x, hit_pt.y));
+      g_pressed_web_target = hit_target;
+    }
+  }
+
+  if (released) {
+    HWND up_target = g_pressed_web_target ? g_pressed_web_target : hit_target;
+    g_pressed_web_target = NULL;
+    if (up_target) {
+      POINT pt = {x, y};
+      if (ScreenToClient(up_target, &pt)) {
+        PostMessageW(up_target, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+      }
+    }
+  }
+}
 
 static void store_forwarded_cursor(INT32 x, INT32 y) {
   UINT64 packed = ((UINT64)(UINT32)x << 32) | (UINT32)y;
@@ -240,6 +362,9 @@ typedef struct {
   INT32 scy_fp;
   INT32 phys_w;
   INT32 phys_h;
+  UINT32 buttons;
+  UINT32 press_seq;
+  UINT32 release_seq;
 } wp_cursor_ipc_t;
 
 typedef struct {
@@ -428,6 +553,10 @@ static DWORD WINAPI cursor_ipc_poll_thread(LPVOID param) {
   monitors.count = 0;
   unsigned int poll_count = 0;
 
+  INT32 last_x = 0, last_y = 0;
+  UINT32 last_press_seq = 0, last_release_seq = 0;
+  BOOL have_last = FALSE;
+
   for (;;) {
     Sleep(WP_CURSOR_POLL_MS);
 
@@ -450,28 +579,56 @@ static DWORD WINAPI cursor_ipc_poll_thread(LPVOID param) {
       continue;
     }
 
-    INT32 win_x = 0;
-    INT32 win_y = 0;
+    INT32 x = 0;
+    INT32 y = 0;
+    UINT32 buttons = 0;
+    UINT32 press_seq = 0;
+    UINT32 release_seq = 0;
     if (read_bytes == sizeof(wp_cursor_ipc_t) &&
         payload.v2.magic == WP_CURSOR_IPC_MAGIC) {
+      x = payload.v2.x;
+      y = payload.v2.y;
       if (payload.v2.has_monitor) {
         if (monitors.count == 0 ||
             (poll_count % WP_MONITOR_REFRESH_POLLS) == 0) {
           refresh_win_monitors(&monitors);
         }
         poll_count++;
-        if (!map_monitor_cursor(&monitors, &payload.v2, &win_x, &win_y)) {
-          win_x = payload.v2.x;
-          win_y = payload.v2.y;
-        }
-      } else {
-        win_x = payload.v2.x;
-        win_y = payload.v2.y;
+        map_monitor_cursor(&monitors, &payload.v2, &x, &y);
       }
-      store_forwarded_cursor(win_x, win_y);
+      buttons = payload.v2.buttons;
+      press_seq = payload.v2.press_seq;
+      release_seq = payload.v2.release_seq;
     } else if (read_bytes == sizeof(payload.legacy)) {
-      store_forwarded_cursor(payload.legacy[0], payload.legacy[1]);
+      x = payload.legacy[0];
+      y = payload.legacy[1];
+    } else {
+      continue;
     }
+
+    store_forwarded_cursor(x, y);
+    InterlockedExchange(&g_forwarded_left_down, (buttons & 1u) ? 1 : 0);
+
+    BOOL moved = !have_last || x != last_x || y != last_y;
+    BOOL pressed = have_last && press_seq != last_press_seq;
+    BOOL released = have_last && release_seq != last_release_seq;
+    if (pressed) {
+      DWORD until = GetTickCount() + FORWARDED_CLICK_LATCH_MS;
+      if (until == 0) {
+        until = 1;
+      }
+      InterlockedExchange(&g_forwarded_left_latch_until, (LONG)until);
+    }
+
+    if (moved || pressed || released) {
+      forward_cursor_to_web_wallpapers(x, y, buttons, moved, pressed, released);
+    }
+
+    last_x = x;
+    last_y = y;
+    last_press_seq = press_seq;
+    last_release_seq = release_seq;
+    have_last = TRUE;
   }
 
   return 0;
@@ -480,6 +637,13 @@ static DWORD WINAPI cursor_ipc_poll_thread(LPVOID param) {
 void install_cursor_hooks(void) {
   install_get_cursor_pos_hook();
   install_screen_to_client_hook();
+
+  FARPROC orig_gks =
+      patch_iat(GetModuleHandleW(NULL), "USER32.dll", "GetKeyState",
+                (FARPROC)(void *)fake_GetKeyState);
+  real_GetKeyState = (GetKeyState_t)(void *)orig_gks;
+  debug_log(orig_gks ? "install_cursor_hooks: patch_iat GetKeyState OK"
+                     : "install_cursor_hooks: patch_iat GetKeyState NOT FOUND");
 
   HANDLE cursor_thread =
       CreateThread(NULL, 0, cursor_forward_thread, NULL, 0, NULL);

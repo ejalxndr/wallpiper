@@ -32,23 +32,32 @@
 #include "ui_shadow.h"
 #include "util.h"
 #include "video_audio.h"
-#include "wallpaper_tracker.h"
 #include "waitobj.h"
+#include "wallpaper_tracker.h"
 #include "window_visibility.h"
 
 HWND g_fake_empty_workerw;
 HWND g_fake_icon_workerw;
 static HWND g_fake_progman;
 static HWND g_fake_defview;
+static volatile LONG g_progman_lock;
 typedef HWND(WINAPI *FindWindowW_t)(LPCWSTR, LPCWSTR);
 static FindWindowW_t real_FindWindowW;
 
-static void ensure_fake_progman_family(void) {
-  if (g_fake_progman && IsWindow(g_fake_progman) && g_fake_empty_workerw &&
-      IsWindow(g_fake_empty_workerw)) {
-    return;
-  }
-
+/*
+ * On real Windows, Progman and its WorkerW siblings belong to explorer.exe,
+ * which runs its own independent message pump. If we created them on
+ * wallpaper64.exe's main UI thread instead, any child thread (such as WE's
+ * wallpaper transition thread) or child process (such as webwallpaper64.exe)
+ * calling CreateWindowExW / ShowWindow / DestroyWindow on a WS_CHILD of
+ * g_fake_empty_workerw sends synchronous cross-thread messages to the parent
+ * and deadlocks whenever wallpaper64.exe's main UI thread is blocked in
+ * std::thread::join() or WaitForSingleObject() waiting for that child to exit.
+ * Hosting the fake Progman/WorkerW family on a dedicated thread that only
+ * pumps messages prevents that AB-BA deadlock.
+ */
+static DWORD WINAPI progman_window_thread(LPVOID param) {
+  HANDLE ready = (HANDLE)param;
   HINSTANCE hinst = GetModuleHandleW(NULL);
   WNDCLASSEXW wc = {0};
   wc.cbSize = sizeof(wc);
@@ -62,13 +71,12 @@ static void ensure_fake_progman_family(void) {
   wc.lpszClassName = L"SHELLDLL_DefView";
   RegisterClassExW(&wc);
 
-  g_fake_progman = CreateWindowExW(0, L"Progman", L"Program Manager", WS_POPUP,
-                                   0, 0, 0, 0, NULL, NULL, hinst, NULL);
-  g_fake_icon_workerw = CreateWindowExW(0, L"WorkerW", L"", WS_POPUP, 0, 0, 0,
-                                        0, NULL, NULL, hinst, NULL);
-  g_fake_defview =
-      CreateWindowExW(0, L"SHELLDLL_DefView", L"", WS_CHILD, 0, 0, 0, 0,
-                      g_fake_icon_workerw, NULL, hinst, NULL);
+  HWND progman = CreateWindowExW(0, L"Progman", L"Program Manager", WS_POPUP, 0,
+                                 0, 0, 0, NULL, NULL, hinst, NULL);
+  HWND icon_workerw = CreateWindowExW(0, L"WorkerW", L"", WS_POPUP, 0, 0, 0, 0,
+                                      NULL, NULL, hinst, NULL);
+  HWND defview = CreateWindowExW(0, L"SHELLDLL_DefView", L"", WS_CHILD, 0, 0, 0,
+                                 0, icon_workerw, NULL, hinst, NULL);
 
   int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
   int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -79,8 +87,54 @@ static void ensure_fake_progman_family(void) {
   if (sh <= 0)
     sh = 1080;
 
-  g_fake_empty_workerw = CreateWindowExW(0, L"WorkerW", L"", WS_POPUP, vx, vy,
-                                         sw, sh, NULL, NULL, hinst, NULL);
+  HWND empty_workerw = CreateWindowExW(0, L"WorkerW", L"", WS_POPUP, vx, vy, sw,
+                                       sh, NULL, NULL, hinst, NULL);
+
+  g_fake_progman = progman;
+  g_fake_icon_workerw = icon_workerw;
+  g_fake_defview = defview;
+  g_fake_empty_workerw = empty_workerw;
+
+  reassert_workerw_zorder();
+
+  if (ready) {
+    SetEvent(ready);
+  }
+
+  MSG msg;
+  while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    DispatchMessageW(&msg);
+  }
+  return 0;
+}
+
+static void ensure_fake_progman_family(void) {
+  if (g_fake_progman && IsWindow(g_fake_progman) && g_fake_empty_workerw &&
+      IsWindow(g_fake_empty_workerw)) {
+    return;
+  }
+
+  while (InterlockedCompareExchange(&g_progman_lock, 1, 0) != 0) {
+    Sleep(1);
+  }
+
+  if (!(g_fake_progman && IsWindow(g_fake_progman) && g_fake_empty_workerw &&
+        IsWindow(g_fake_empty_workerw))) {
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE thread =
+        CreateThread(NULL, 0, progman_window_thread, ready, 0, NULL);
+    if (thread) {
+      if (ready) {
+        WaitForSingleObject(ready, INFINITE);
+      }
+      CloseHandle(thread);
+    }
+    if (ready) {
+      CloseHandle(ready);
+    }
+  }
+
+  InterlockedExchange(&g_progman_lock, 0);
 }
 
 void reassert_workerw_zorder(void) {

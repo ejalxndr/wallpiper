@@ -70,8 +70,28 @@ wp_InterlockedCompareExchange64(LONGLONG volatile *Destination,
   return Comparand;
 }
 
+static inline LONG wp_InterlockedIncrement(LONG volatile *Addend) {
+  LONG delta = 1;
+  __asm__ volatile("lock xaddl %0, %1"
+                   : "+r"(delta), "+m"(*Addend)
+                   :
+                   : "memory");
+  return delta + 1;
+}
+
+static inline LONG wp_InterlockedDecrement(LONG volatile *Addend) {
+  LONG delta = -1;
+  __asm__ volatile("lock xaddl %0, %1"
+                   : "+r"(delta), "+m"(*Addend)
+                   :
+                   : "memory");
+  return delta - 1;
+}
+
 #define InterlockedExchange wp_InterlockedExchange
 #define InterlockedCompareExchange wp_InterlockedCompareExchange
+#define InterlockedIncrement wp_InterlockedIncrement
+#define InterlockedDecrement wp_InterlockedDecrement
 #define InterlockedExchange64 wp_InterlockedExchange64
 #define InterlockedCompareExchange64 wp_InterlockedCompareExchange64
 

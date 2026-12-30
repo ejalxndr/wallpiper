@@ -102,6 +102,7 @@ enum class CtlRequest {
   DebugOn,
   DebugOff,
   CursorPos,
+  CursorButtons,
   Ping,
   Capture,
   RenderNode,
@@ -163,7 +164,8 @@ struct CtlRequestCapture {
 };
 /* Only valid to call when parseCtlRequest() returned CtlRequest::Capture
  * for the same line. */
-std::optional<CtlRequestCapture> parseCtlRequestCapture(const std::string &line);
+std::optional<CtlRequestCapture>
+parseCtlRequestCapture(const std::string &line);
 
 struct CtlResponseOk {};
 struct CtlResponseErr {
@@ -184,6 +186,11 @@ struct CtlResponseCursorPos {
   int32_t physHeight =
       0; /* active screen physical pixel height (0 if unknown) */
 };
+struct CtlResponseCursorButtons {
+  uint32_t buttons = 0;
+  uint32_t leftPressSeq = 0;
+  uint32_t leftReleaseSeq = 0;
+};
 struct CtlResponseRenderNode {
   uint32_t major = 0;
   uint32_t minor = 0;
@@ -191,6 +198,7 @@ struct CtlResponseRenderNode {
 
 using CtlResponse =
     std::variant<CtlResponseOk, CtlResponseErr, CtlResponseGeometry,
-                CtlResponseCursorPos, CtlResponseRenderNode>;
+                 CtlResponseCursorPos, CtlResponseCursorButtons,
+                 CtlResponseRenderNode>;
 std::string encodeCtlResponse(const CtlResponse &response);
 } // namespace WallpiperProtocol

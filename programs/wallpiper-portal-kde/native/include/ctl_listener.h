@@ -41,6 +41,8 @@ class CtlListener : public QObject {
 public:
   using CursorPosProvider =
       std::function<std::optional<WallpiperProtocol::CtlResponseCursorPos>()>;
+  using CursorButtonsProvider = std::function<
+      std::optional<WallpiperProtocol::CtlResponseCursorButtons>()>;
   using GeometryProvider =
       std::function<std::optional<WallpiperProtocol::MonitorGeometry>()>;
   using DetachHandler = std::function<void()>;
@@ -63,6 +65,7 @@ public:
   void stop();
 
   void setCursorPosProvider(CursorPosProvider provider);
+  void setCursorButtonsProvider(CursorButtonsProvider provider);
   void setGeometryProvider(GeometryProvider provider);
   void setDetachHandler(DetachHandler handler);
   void setDebugHandler(DebugHandler handler);
@@ -81,6 +84,7 @@ private:
   std::atomic<bool> m_running{false};
 
   CursorPosProvider m_cursorPosProvider;
+  CursorButtonsProvider m_cursorButtonsProvider;
   GeometryProvider m_geometryProvider;
   DetachHandler m_detachHandler;
   DebugHandler m_debugHandler;

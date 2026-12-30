@@ -51,10 +51,17 @@ typedef struct {
   int32_t scy_fp;
   int32_t phys_w;
   int32_t phys_h;
+  uint32_t buttons;
+  uint32_t press_seq;
+  uint32_t release_seq;
 } wp_cursor_ipc_t;
 
+/*
+ * Only wallpaper64.exe reads the cursor file (loader/coff/cursor.c), which
+ * also forwards the cursor into web wallpapers, so webwallpaper64.exe and its
+ * Chromium subprocesses must not each poll the portal for it.
+ */
 static const char *const target_process_names[] = {"wallpaper64.exe"};
-static const char *const target_cmdline_markers[] = {"webwallpaper64.exe"};
 
 static bool ctl_socket_path(char *out, size_t out_len) {
   const char *path = getenv("WALLPIPER_PORTAL_CTL_SOCKET");
@@ -65,7 +72,7 @@ static bool ctl_socket_path(char *out, size_t out_len) {
   return n > 0 && (size_t)n < out_len;
 }
 
-static bool query_cursor_pos(wp_cursor_ipc_t *out) {
+static bool ctl_query(const char *cmd, char *buf, size_t buf_len) {
   char path[256];
   if (!ctl_socket_path(path, sizeof(path))) {
     return false;
@@ -90,16 +97,15 @@ static bool query_cursor_pos(wp_cursor_ipc_t *out) {
     return false;
   }
 
-  static const char cmd[] = "CURSOR_POS\n";
-  if (write(sock, cmd, sizeof(cmd) - 1) != (ssize_t)(sizeof(cmd) - 1)) {
+  size_t cmd_len = strlen(cmd);
+  if (write(sock, cmd, cmd_len) != (ssize_t)cmd_len) {
     close(sock);
     return false;
   }
 
-  char buf[128];
   size_t total = 0;
-  while (total < sizeof(buf) - 1) {
-    ssize_t n = read(sock, buf + total, sizeof(buf) - 1 - total);
+  while (total < buf_len - 1) {
+    ssize_t n = read(sock, buf + total, buf_len - 1 - total);
     if (n <= 0) {
       break;
     }
@@ -107,6 +113,14 @@ static bool query_cursor_pos(wp_cursor_ipc_t *out) {
   }
   close(sock);
   buf[total] = '\0';
+  return total > 0;
+}
+
+static bool query_cursor_pos(wp_cursor_ipc_t *out) {
+  char buf[128];
+  if (!ctl_query("CURSOR_POS\n", buf, sizeof(buf))) {
+    return false;
+  }
 
   memset(out, 0, sizeof(*out));
   int matched = sscanf(buf, "CURSOR_POS %d %d %d %d %d %d %d %d", &out->x,
@@ -120,6 +134,26 @@ static bool query_cursor_pos(wp_cursor_ipc_t *out) {
   if (matched >= 2) {
     out->magic = WP_CURSOR_IPC_MAGIC;
     out->has_monitor = 0;
+    return true;
+  }
+  return false;
+}
+
+static bool query_cursor_buttons(uint32_t *buttons, uint32_t *press_seq,
+                                 uint32_t *release_seq, bool *supported) {
+  char buf[64];
+  if (!ctl_query("CURSOR_BUTTONS\n", buf, sizeof(buf))) {
+    return false;
+  }
+  if (strncmp(buf, "ERR unrecognized", 16) == 0) {
+    *supported = false;
+    return false;
+  }
+  unsigned b = 0, p = 0, r = 0;
+  if (sscanf(buf, "CURSOR_BUTTONS %u %u %u", &b, &p, &r) == 3) {
+    *buttons = (uint32_t)b;
+    *press_seq = (uint32_t)p;
+    *release_seq = (uint32_t)r;
     return true;
   }
   return false;
@@ -168,25 +202,6 @@ bool interpose_is_target_process(void) {
     }
   }
 
-  if (!result) {
-    FILE *cf = fopen("/proc/self/cmdline", "r");
-    if (cf) {
-      char buf[4096];
-      size_t n = fread(buf, 1, sizeof(buf), cf);
-      fclose(cf);
-      for (size_t i = 0; i < sizeof(target_cmdline_markers) /
-                                 sizeof(target_cmdline_markers[0]);
-           i++) {
-        size_t marker_len = strlen(target_cmdline_markers[i]);
-        if (marker_len > 0 && n >= marker_len &&
-            memmem(buf, n, target_cmdline_markers[i], marker_len) != NULL) {
-          result = true;
-          break;
-        }
-      }
-    }
-  }
-
   if (result) {
     __atomic_store_n(&cached, 1, __ATOMIC_RELAXED);
   }
@@ -212,9 +227,19 @@ static void *cursor_forward_thread(void *arg) {
     return NULL;
   }
 
+  bool buttons_supported = true;
+  uint32_t buttons = 0, press_seq = 0, release_seq = 0;
+
   for (;;) {
     wp_cursor_ipc_t payload;
     if (query_cursor_pos(&payload)) {
+      if (buttons_supported) {
+        query_cursor_buttons(&buttons, &press_seq, &release_seq,
+                             &buttons_supported);
+      }
+      payload.buttons = buttons;
+      payload.press_seq = press_seq;
+      payload.release_seq = release_seq;
       if (pwrite(fd, &payload, sizeof(payload), 0) !=
           (ssize_t)sizeof(payload)) {
         wp_log("cursor forward: pwrite failed");

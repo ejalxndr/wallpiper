@@ -40,23 +40,30 @@ static CreateProcessA_t real_CreateProcessA;
 static CreateProcessW_t real_CreateProcessW;
 
 /*
- * Extra switches for Wallpaper Engine's CEF UI (wallpaperui.exe):
+ * Extra switches for Wallpaper Engine's CEF processes:
  *
- * --no-sandbox: Chromium's sandbox broker calls
- *   USERENV!DeriveAppContainerSidFromAppContainerName (delay-loaded) when it
- *   launches certain child processes. Wine doesn't implement it, so the
- *   delay-load helper raises 0xC06D007F and the whole UI crashes a few
- *   minutes in. Without the sandbox, that path is never taken.
+ * wallpaperui.exe:
+ *   --no-sandbox: Chromium's sandbox broker calls
+ *     USERENV!DeriveAppContainerSidFromAppContainerName (delay-loaded) when it
+ *     launches certain child processes. Wine doesn't implement it, so the
+ *     delay-load helper raises 0xC06D007F and the whole UI crashes a few
+ *     minutes in. Without the sandbox, that path is never taken.
+ *   --force-device-scale-factor: from WALLPIPER_WE_UI_SCALE_FACTOR.
  *
- * --force-device-scale-factor: from WALLPIPER_WE_UI_SCALE_FACTOR.
+ * webwallpaper64.exe:
+ *   --no-sandbox: same 0xC06D007F crash in Chromium's sandbox broker.
+ *   --disable-direct-composition: otherwise the GPU process presents through
+ *     DirectComposition, which never reaches a Vulkan swapchain under DXVK, so
+ *     the capture layer sees no frames. Without it Chromium falls back to a
+ *     plain DXGI HWND swapchain.
  *
  * Returns a malloc'd command line, or NULL if nothing needs adding. Built on
  * the heap because WE passes a long -monitormap JSON and wsprintf would
  * silently truncate at 1024 characters.
  */
-#define WP_UI_SWITCHES_MAX 96
+#define WP_CEF_SWITCHES_MAX 128
 
-static size_t ui_switches(BOOL has_no_sandbox, char out[WP_UI_SWITCHES_MAX]) {
+static size_t ui_switches(BOOL has_no_sandbox, char out[WP_CEF_SWITCHES_MAX]) {
   size_t n = 0;
   out[0] = '\0';
 
@@ -72,9 +79,22 @@ static size_t ui_switches(BOOL has_no_sandbox, char out[WP_UI_SWITCHES_MAX]) {
   return n;
 }
 
-static LPSTR build_ui_cmdline_a(LPCSTR orig) {
-  char extra[WP_UI_SWITCHES_MAX];
-  size_t extra_len = ui_switches(ansi_contains_ci(orig, "--no-sandbox"), extra);
+static size_t web_switches(BOOL has_no_sandbox, BOOL has_disable_dcomp,
+                           char out[WP_CEF_SWITCHES_MAX]) {
+  size_t n = 0;
+  out[0] = '\0';
+
+  if (!has_no_sandbox) {
+    n += (size_t)wsprintfA(out + n, " --no-sandbox");
+  }
+  if (!has_disable_dcomp) {
+    n += (size_t)wsprintfA(out + n, " --disable-direct-composition");
+  }
+  return n;
+}
+
+static LPSTR append_switches_a(LPCSTR orig, const char *extra,
+                               size_t extra_len) {
   if (extra_len == 0) {
     return NULL;
   }
@@ -88,10 +108,8 @@ static LPSTR build_ui_cmdline_a(LPCSTR orig) {
   return buf;
 }
 
-static LPWSTR build_ui_cmdline_w(LPCWSTR orig) {
-  char extra[WP_UI_SWITCHES_MAX];
-  size_t extra_len =
-      ui_switches(wide_contains_ci(orig, L"--no-sandbox"), extra);
+static LPWSTR append_switches_w(LPCWSTR orig, const char *extra,
+                                size_t extra_len) {
   if (extra_len == 0) {
     return NULL;
   }
@@ -108,6 +126,35 @@ static LPWSTR build_ui_cmdline_w(LPCWSTR orig) {
   return buf;
 }
 
+static LPSTR build_ui_cmdline_a(LPCSTR orig) {
+  char extra[WP_CEF_SWITCHES_MAX];
+  size_t extra_len = ui_switches(ansi_contains_ci(orig, "--no-sandbox"), extra);
+  return append_switches_a(orig, extra, extra_len);
+}
+
+static LPWSTR build_ui_cmdline_w(LPCWSTR orig) {
+  char extra[WP_CEF_SWITCHES_MAX];
+  size_t extra_len =
+      ui_switches(wide_contains_ci(orig, L"--no-sandbox"), extra);
+  return append_switches_w(orig, extra, extra_len);
+}
+
+static LPSTR build_web_cmdline_a(LPCSTR orig) {
+  char extra[WP_CEF_SWITCHES_MAX];
+  size_t extra_len = web_switches(
+      ansi_contains_ci(orig, "--no-sandbox"),
+      ansi_contains_ci(orig, "--disable-direct-composition"), extra);
+  return append_switches_a(orig, extra, extra_len);
+}
+
+static LPWSTR build_web_cmdline_w(LPCWSTR orig) {
+  char extra[WP_CEF_SWITCHES_MAX];
+  size_t extra_len = web_switches(
+      wide_contains_ci(orig, L"--no-sandbox"),
+      wide_contains_ci(orig, L"--disable-direct-composition"), extra);
+  return append_switches_w(orig, extra, extra_len);
+}
+
 static BOOL WINAPI fake_CreateProcessA(
     LPCSTR lpApplicationName, LPSTR lpCommandLine,
     LPSECURITY_ATTRIBUTES lpProcessAttributes,
@@ -119,8 +166,17 @@ static BOOL WINAPI fake_CreateProcessA(
       (lpApplicationName &&
        ansi_contains_ci(lpApplicationName, "wallpaperui.exe")) ||
       (lpCommandLine && ansi_contains_ci(lpCommandLine, "wallpaperui.exe"));
+  BOOL is_webwallpaper =
+      (lpApplicationName &&
+       ansi_contains_ci(lpApplicationName, "webwallpaper64.exe")) ||
+      (lpCommandLine && ansi_contains_ci(lpCommandLine, "webwallpaper64.exe"));
   if (is_wallpaperui && lpCommandLine) {
     patched_cmdline = build_ui_cmdline_a(lpCommandLine);
+    if (patched_cmdline) {
+      lpCommandLine = patched_cmdline;
+    }
+  } else if (is_webwallpaper && lpCommandLine) {
+    patched_cmdline = build_web_cmdline_a(lpCommandLine);
     if (patched_cmdline) {
       lpCommandLine = patched_cmdline;
     }
@@ -161,8 +217,17 @@ static BOOL WINAPI fake_CreateProcessW(
       (lpApplicationName &&
        wide_contains_ci(lpApplicationName, L"wallpaperui.exe")) ||
       (lpCommandLine && wide_contains_ci(lpCommandLine, L"wallpaperui.exe"));
+  BOOL is_webwallpaper =
+      (lpApplicationName &&
+       wide_contains_ci(lpApplicationName, L"webwallpaper64.exe")) ||
+      (lpCommandLine && wide_contains_ci(lpCommandLine, L"webwallpaper64.exe"));
   if (is_wallpaperui && lpCommandLine) {
     patched_cmdline = build_ui_cmdline_w(lpCommandLine);
+    if (patched_cmdline) {
+      lpCommandLine = patched_cmdline;
+    }
+  } else if (is_webwallpaper && lpCommandLine) {
+    patched_cmdline = build_web_cmdline_w(lpCommandLine);
     if (patched_cmdline) {
       lpCommandLine = patched_cmdline;
     }
