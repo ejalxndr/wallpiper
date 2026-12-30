@@ -1,3 +1,51 @@
+# [2.2.0](https://github.com/ejalxndr/wallpiper/compare/v2.1.0...v2.2.0) (2026-12-30)
+
+
+### Bug Fixes
+
+* bring wallpapers back after suspend ([47708f3](https://github.com/ejalxndr/wallpiper/commit/47708f35117e65a70b13e477fa6bd37ecb692b14))
+* **coff:** forward cursor input into web wallpapers ([a87d6fa](https://github.com/ejalxndr/wallpiper/commit/a87d6fa86921e33497a967e1ef6202444de76f55))
+* **coff:** hide wallpaperui.exe shadow popups ([9891be9](https://github.com/ejalxndr/wallpiper/commit/9891be91b2bab51abe8cb2007d109b77a8457214))
+* **coff:** honor UnregisterWaitEx completion and prevent TerminateProcess wait race ([b9d0728](https://github.com/ejalxndr/wallpiper/commit/b9d0728e347c2e41a50ebd00397f5af79f525732))
+* **coff:** host fake Progman/WorkerW windows on a dedicated message thread ([f1dab9c](https://github.com/ejalxndr/wallpiper/commit/f1dab9c56e4c9fe559f9798c2f6c295467db4e40))
+* **coff:** ignore cursor updates for wallpaper windows outside the cursor's monitor ([0657295](https://github.com/ejalxndr/wallpiper/commit/065729515ca0a43a21077b85ff8049565c23f91f))
+* **coff:** keep waits working while the hook is installed ([77a1883](https://github.com/ejalxndr/wallpiper/commit/77a188379b15639c58fa753df8e1a779c928bb3f))
+* **coff:** launch wallpaperui.exe with --no-sandbox ([6c1ffb2](https://github.com/ejalxndr/wallpiper/commit/6c1ffb2ce3063f9490245270e55485b99b61d05b))
+* **coff:** launch webwallpaper64.exe without sandbox or DirectComposition ([c9fb7db](https://github.com/ejalxndr/wallpiper/commit/c9fb7dbf3711f30a9cc62fec4f7facc7edef35ca))
+* **coff:** pump sent messages while waiting for webwallpaper64.exe to exit ([eada985](https://github.com/ejalxndr/wallpiper/commit/eada9853e48d08eed515e8aba31b72c4a62a9f8d))
+* draw Wallpaper Engine's tray icon for the desktop's color scheme ([412aa6d](https://github.com/ejalxndr/wallpiper/commit/412aa6db6e767857f55fa2658bbb583cabc7c732))
+* follow the loaded wallpaper for native video hand-off ([d44bf83](https://github.com/ejalxndr/wallpiper/commit/d44bf831595863661fd27c74528c64ee75a4c446))
+* **hyprland:** map cursor position into XWayland coordinates ([d643219](https://github.com/ejalxndr/wallpiper/commit/d643219598c5f2ba39cb1a31aa5816706419f9d7))
+* **kde-portal:** allow size-based channel takeover when switching renderers ([7dc5a1b](https://github.com/ejalxndr/wallpiper/commit/7dc5a1b40e709760c98062dd3b6dbe5dbf418649))
+* **kde-portal:** close buffers that were never imported ([32b0aca](https://github.com/ejalxndr/wallpiper/commit/32b0acadf5236132243696f3885168c2d23c3ae3))
+* **kde-portal:** rebind capture channels for every Wallpaper Engine session ([234ffac](https://github.com/ejalxndr/wallpiper/commit/234ffac659df2fd96111e614f1c37da8649fcff0))
+* **kde,cursor:** map cursor coordinates accurately across fractional scaling and multi-monitor layouts ([bf7e389](https://github.com/ejalxndr/wallpiper/commit/bf7e389aa22bec12716ef73c3cffe872d58280bc))
+* **kde:** build channel rebinding as C++17 ([29f4d88](https://github.com/ejalxndr/wallpiper/commit/29f4d88f107255392fdbbbb1783beb771c8a2fec))
+* **kde:** keep a replaced stream from taking its screen back ([e9efa2b](https://github.com/ejalxndr/wallpiper/commit/e9efa2b982e2aef4eea54bfa218576f948a0333f))
+* **kde:** keep the wallpaper working without Qt Multimedia ([bf89bf6](https://github.com/ejalxndr/wallpiper/commit/bf89bf631f09ca6aa36e9fd423c93ad6e394ef1c))
+* **kde:** rebind capture channels when the stream position changes ([06cbfa9](https://github.com/ejalxndr/wallpiper/commit/06cbfa9e5ab1640c7ad0d7058ac4f1b2f051ecc1))
+* play native videos only on the monitors that show them ([5c68777](https://github.com/ejalxndr/wallpiper/commit/5c6877712e8b21d4c96bf85f087599926987e3bd))
+* **portals:** let the newest stream at a position take its output ([9fbc909](https://github.com/ejalxndr/wallpiper/commit/9fbc909955eab824b46f5703134afb97284c6634))
+* silence Wallpaper Engine's audio for natively played videos ([12893de](https://github.com/ejalxndr/wallpiper/commit/12893de82c8702f6c2be2e59c98fce26d60a9ef3))
+* **tray:** don't miss Wallpaper Engine's icon while it starts ([40e2146](https://github.com/ejalxndr/wallpiper/commit/40e2146a28e28c88269909a50d98b8bb2d95ef6d))
+* **vk-layer:** allocate wire channels across processes ([b6b2ce2](https://github.com/ejalxndr/wallpiper/commit/b6b2ce23fad060b019242dd629d17f3c3086bb04))
+* **vk-layer:** capture web wallpapers under GE-Proton child rendering ([effdf96](https://github.com/ejalxndr/wallpiper/commit/effdf96d3aaed90e61182a384bd46144a35ab539))
+* **vk-layer:** keep rendering on the portal's GPU by default ([1d8b5c4](https://github.com/ejalxndr/wallpiper/commit/1d8b5c4749f0dfb17a58f5c84d7a677ce2418175))
+* **vk-layer:** track every Vulkan instance, not just the first ([9c266cb](https://github.com/ejalxndr/wallpiper/commit/9c266cbc39ba319b47f206336465daf61a4bf819))
+* **wallpiperd:** recover native videos when the portal restarts or rejects them ([bae2ff0](https://github.com/ejalxndr/wallpiper/commit/bae2ff05c78e178f039e6a001eb6c72cf045b4ef))
+* **wallpiperd:** reliably apply wallpapers on every launch ([4c978d4](https://github.com/ejalxndr/wallpiper/commit/4c978d4c876c1b227914b31ea3a908b4b7ede3bb))
+* **wallpiperd:** shut down when Wallpaper Engine exits ([ac57ac7](https://github.com/ejalxndr/wallpiper/commit/ac57ac7ded2e7efc88aea33c01a67eb199f40998))
+
+
+### Features
+
+* apply Wallpaper Engine's audio and playback rules to native video ([7de5243](https://github.com/ejalxndr/wallpiper/commit/7de5243fe2bdcae13644feefc5e0cf2f055d2b4d))
+* **cursor:** forward desktop left clicks to web and scene wallpapers ([ea9edc5](https://github.com/ejalxndr/wallpiper/commit/ea9edc55e5aae5a11d3422c7c00a26412eae3f47))
+* **kde-portal:** expose desktop mouse button state and click counters ([d30d9d6](https://github.com/ejalxndr/wallpiper/commit/d30d9d6c2dedd856a7d343ec32440650c356154a))
+* play video wallpapers natively in the KDE portal ([8cbef34](https://github.com/ejalxndr/wallpiper/commit/8cbef348df61d4e12c9089e3dd546a3536a8a41d))
+* **tray:** sharp tray icon that follows the color scheme live ([6e4433d](https://github.com/ejalxndr/wallpiper/commit/6e4433da1d986f2d14dfac2bad375dbf8ed78a7c))
+* **vk-layer:** add WALLPIPER_GPU selection and automatic cross-GPU capture ([5d1b111](https://github.com/ejalxndr/wallpiper/commit/5d1b1111680ef733d5314862277396d3479f167e))
+
 # [2.1.0](https://github.com/ejalxndr/wallpiper/compare/v2.0.1...v2.1.0) (2026-09-13)
 
 
