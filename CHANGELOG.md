@@ -1,3 +1,11 @@
+## [2.2.1](https://github.com/ejalxndr/wallpiper/compare/v2.2.0...v2.2.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **gnome:** support mutter 51 ([d7635fe](https://github.com/ejalxndr/wallpiper/commit/d7635fe2c70399fe3628becc020d2479f701f1c7))
+* **packaging:** add missing mesa dependency to wayland portals ([f50b09d](https://github.com/ejalxndr/wallpiper/commit/f50b09d0ce0727fa8fd047a0cd69e7295902b676))
+
 # [2.2.0](https://github.com/ejalxndr/wallpiper/compare/v2.1.0...v2.2.0) (2026-12-30)
 
 
