@@ -87,7 +87,8 @@ static void load_device_procs(wp_device_data_t *data,
 
 wp_device_data_t *wp_device_data_create(VkDevice device,
                                         VkPhysicalDevice physical_device,
-                                        PFN_vkGetDeviceProcAddr next_gdpa) {
+                                        PFN_vkGetDeviceProcAddr next_gdpa,
+                                        bool cross_gpu) {
   wp_device_data_t *data = calloc(1, sizeof(wp_device_data_t));
   if (!data) {
     return NULL;
@@ -101,6 +102,7 @@ wp_device_data_t *wp_device_data_create(VkDevice device,
   data->device = device;
   data->physical_device = physical_device;
   data->next_gdpa = next_gdpa;
+  data->cross_gpu = cross_gpu;
   load_device_procs(data, next_gdpa, device);
 
   if (wp_capture_is_target_process()) {
@@ -196,10 +198,11 @@ void wp_queue_family_set(wp_device_data_t *device_data, VkQueue queue,
   pthread_mutex_unlock(&device_data->queue_family_mutex);
 }
 
-bool wp_instance_find_memory_type(wp_device_data_t *device_data,
-                                  uint32_t type_bits,
-                                  VkMemoryPropertyFlags flags,
-                                  uint32_t *out_index) {
+bool wp_instance_find_memory_type_ex(wp_device_data_t *device_data,
+                                     uint32_t type_bits,
+                                     VkMemoryPropertyFlags required_flags,
+                                     VkMemoryPropertyFlags forbidden_flags,
+                                     uint32_t *out_index) {
   VkPhysicalDeviceMemoryProperties props;
   if (!wp_instance_get_memory_properties(device_data->physical_device,
                                          &props)) {
@@ -207,13 +210,23 @@ bool wp_instance_find_memory_type(wp_device_data_t *device_data,
   }
   for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
     bool bit_set = (type_bits & (1u << i)) != 0;
-    bool has_flags = (props.memoryTypes[i].propertyFlags & flags) == flags;
-    if (bit_set && has_flags) {
+    VkMemoryPropertyFlags mem_flags = props.memoryTypes[i].propertyFlags;
+    bool has_required = (mem_flags & required_flags) == required_flags;
+    bool has_forbidden = (mem_flags & forbidden_flags) != 0;
+    if (bit_set && has_required && !has_forbidden) {
       *out_index = i;
       return true;
     }
   }
   return false;
+}
+
+bool wp_instance_find_memory_type(wp_device_data_t *device_data,
+                                  uint32_t type_bits,
+                                  VkMemoryPropertyFlags flags,
+                                  uint32_t *out_index) {
+  return wp_instance_find_memory_type_ex(device_data, type_bits, flags, 0,
+                                         out_index);
 }
 
 static VKAPI_ATTR void VKAPI_CALL wp_GetDeviceQueue(VkDevice device,

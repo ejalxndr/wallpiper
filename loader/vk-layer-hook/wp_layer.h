@@ -81,6 +81,7 @@ typedef struct {
   VkDevice device;
   VkPhysicalDevice physical_device;
   PFN_vkGetDeviceProcAddr next_gdpa;
+  bool cross_gpu;
 
   PFN_vkCreateSwapchainKHR real_create_swapchain_khr;
   PFN_vkDestroySwapchainKHR real_destroy_swapchain_khr;
@@ -135,7 +136,8 @@ typedef struct {
 
 wp_device_data_t *wp_device_data_create(VkDevice device,
                                         VkPhysicalDevice physical_device,
-                                        PFN_vkGetDeviceProcAddr next_gdpa);
+                                        PFN_vkGetDeviceProcAddr next_gdpa,
+                                        bool cross_gpu);
 wp_device_data_t *wp_device_data_find(void *dispatch_key);
 void wp_device_data_remove(void *dispatch_key);
 
@@ -147,6 +149,11 @@ bool wp_instance_find_memory_type(wp_device_data_t *device_data,
                                   uint32_t type_bits,
                                   VkMemoryPropertyFlags flags,
                                   uint32_t *out_index);
+bool wp_instance_find_memory_type_ex(wp_device_data_t *device_data,
+                                     uint32_t type_bits,
+                                     VkMemoryPropertyFlags required_flags,
+                                     VkMemoryPropertyFlags forbidden_flags,
+                                     uint32_t *out_index);
 
 /* call the next-in-chain function of the instance `pd` belongs to */
 bool wp_instance_get_memory_properties(VkPhysicalDevice pd,

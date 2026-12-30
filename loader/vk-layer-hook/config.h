@@ -29,6 +29,9 @@
 #define WP_CAPTURE_SLOT_COUNT 3
 #define WP_MAX_CAPTURE_CHANNELS 4
 #define WP_SLOT_FENCE_TIMEOUT_NS 4000000ull
+/* Cross-GPU waits for the just-submitted copy (and any prior rendering on the
+ * same queue) to land in system RAM before notifying the foreign compositor. */
+#define WP_CROSS_GPU_FENCE_TIMEOUT_NS 100000000ull
 
 #define WP_LOG_SAMPLE_WARMUP 5ull
 #define WP_LOG_SAMPLE_INTERVAL 300ull

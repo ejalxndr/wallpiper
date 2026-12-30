@@ -29,6 +29,25 @@ layer's search path, tracked renderer PIDs, etc.
 
 **DESCRIPTION**: Directory used for state that should persist across reboots.
 
+## WALLPIPER_GPU
+**DEFAULT**: `discrete`
+
+**DESCRIPTION**: Which GPU Wallpaper Engine's renderer should run on. On hybrid-GPU systems where the
+desktop compositor/portal runs on a different GPU, cross-GPU DMA-BUF capture is handled automatically
+using linear system memory. Falls back to the active portal's GPU if no GPU of the requested type is
+present.
+
+**OPTIONS**: [`discrete`, `integrated`, `portal`]
+* `discrete` (aliases: `dedicated`, `dgpu`): prefer a dedicated/discrete GPU.
+* `integrated` (alias: `igpu`): prefer an integrated GPU (lower power draw on laptops).
+* `portal` (alias: `auto`): match whichever GPU the active portal/compositor is using.
+
+## WALLPIPER_CAPTURE_RENDER_NODE
+**DEFAULT**: unset (selected by `WALLPIPER_GPU`)
+
+**DESCRIPTION**: Explicit DRM render node (`major:minor`, e.g. `226:128`) for Wallpaper Engine's
+renderer. Overrides `WALLPIPER_GPU`.
+
 ## WALLPIPER_WE_UI_SCALE_FACTOR
 **DEFAULT**: unset (no scaling override)
 
