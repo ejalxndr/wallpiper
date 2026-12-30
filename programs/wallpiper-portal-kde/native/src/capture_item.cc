@@ -380,7 +380,13 @@ WallpaperCaptureItem::currentGeometry() const {
   }
   auto *screen = win->screen();
   QRect geometry = screen->geometry();
-  qreal scale = screen->devicePixelRatio();
+  /* On Wayland with fractional scaling, QScreen::devicePixelRatio() returns
+   * the integer wl_output scale (e.g. 2 for 125%), while QWindow receives the
+   * true fractional scale via wp_fractional_scale_v1. */
+  qreal scale = win->devicePixelRatio();
+  if (scale <= 0.0) {
+    scale = screen->devicePixelRatio();
+  }
   if (scale <= 0.0) {
     scale = 1.0;
   }

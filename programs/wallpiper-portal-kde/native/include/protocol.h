@@ -175,6 +175,14 @@ struct CtlResponseGeometry {
 struct CtlResponseCursorPos {
   int32_t x = 0;
   int32_t y = 0;
+  bool hasMonitor = false;
+  int32_t normX = 0;     /* 0..1000000 within the active screen */
+  int32_t normY = 0;     /* 0..1000000 within the active screen */
+  int32_t monitorCx = 0; /* 0..1000000 active screen center X in desktop bbox */
+  int32_t monitorCy = 0; /* 0..1000000 active screen center Y in desktop bbox */
+  int32_t physWidth = 0; /* active screen physical pixel width (0 if unknown) */
+  int32_t physHeight =
+      0; /* active screen physical pixel height (0 if unknown) */
 };
 struct CtlResponseRenderNode {
   uint32_t major = 0;

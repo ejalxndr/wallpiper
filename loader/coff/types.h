@@ -113,6 +113,10 @@ struct HDC__ {
   int unused;
 };
 typedef struct HDC__ *HDC;
+struct HMONITOR__ {
+  int unused;
+};
+typedef struct HMONITOR__ *HMONITOR;
 struct HGDIOBJ__ {
   int unused;
 };

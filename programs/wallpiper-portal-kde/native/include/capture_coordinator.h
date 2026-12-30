@@ -32,11 +32,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+QT_FORWARD_DECLARE_CLASS(QScreen)
 QT_FORWARD_DECLARE_CLASS(QTimer)
 
 namespace WallpiperKde {
@@ -74,6 +76,10 @@ private:
   WallpaperCaptureItem *claimItem(uint32_t channel, quint32 width,
                                   quint32 height, bool hasGeometry,
                                   qint32 geomX, qint32 geomY);
+
+  double screenScale(QScreen *screen, bool *fromWindow = nullptr) const;
+  double xwaylandGlobalScale() const;
+  void sampleCursor();
 
   std::optional<WallpiperProtocol::MonitorGeometry>
   geometryFromActiveItem() const;
@@ -137,8 +143,8 @@ private:
 
   QTimer *m_cursorTimer = nullptr;
   QTimer *m_pendingRetryTimer = nullptr;
-  std::atomic<int32_t> m_cursorX{0};
-  std::atomic<int32_t> m_cursorY{0};
+  mutable std::mutex m_cursorMutex;
+  WallpiperProtocol::CtlResponseCursorPos m_cursorPos;
 };
 
 } // namespace WallpiperKde
