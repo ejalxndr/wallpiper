@@ -375,10 +375,13 @@ void install_wait_hooks(void) {
                 ? "install_wait_hooks: patch_iat TerminateProcess OK"
                 : "install_wait_hooks: patch_iat TerminateProcess NOT FOUND");
 
+  real_WaitForSingleObject = WaitForSingleObject;
   FARPROC orig_wait =
       patch_iat(GetModuleHandleW(NULL), "KERNEL32.dll", "WaitForSingleObject",
                 (FARPROC)fake_WaitForSingleObject);
-  real_WaitForSingleObject = (WaitForSingleObject_t)(void *)orig_wait;
+  if (orig_wait) {
+    real_WaitForSingleObject = (WaitForSingleObject_t)(void *)orig_wait;
+  }
   debug_log(
       orig_wait
           ? "install_wait_hooks: patch_iat WaitForSingleObject OK"
