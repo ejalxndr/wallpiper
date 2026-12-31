@@ -49,7 +49,8 @@ SRCS := \
 	ui_shadow.c \
 	taskbar_theme.c \
 	wallpaper_tracker.c \
-	video_audio.c
+	video_audio.c \
+	mf_compat.c
 
 .PHONY: build build-tcc clean clean-tcc
 
