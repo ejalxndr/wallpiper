@@ -25,6 +25,7 @@
 #include "cursor.h"
 #include "ipc_triggers.h"
 #include "menu.h"
+#include "mf_compat.h"
 #include "pe_iat.h"
 #include "spawn.h"
 #include "taskbar_theme.h"
@@ -191,4 +192,5 @@ void install_progman_hook(void) {
   install_ui_shadow_suppressor();
   install_wallpaper_tracker();
   install_video_audio_hooks();
+  install_mf_compat_hooks();
 }

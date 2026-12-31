@@ -29,11 +29,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define WP_MAX_DEVICES 4
-
 static pthread_mutex_t g_device_table_mutex = PTHREAD_MUTEX_INITIALIZER;
-static wp_device_data_t *g_device_table[WP_MAX_DEVICES];
+static wp_device_data_t **g_device_table = NULL;
 static size_t g_device_table_count = 0;
+static size_t g_device_table_capacity = 0;
 
 typedef struct {
   const char *name;
@@ -115,13 +114,24 @@ wp_device_data_t *wp_device_data_create(VkDevice device,
 
   pthread_mutex_lock(&g_device_table_mutex);
   bool inserted = false;
-  if (g_device_table_count < WP_MAX_DEVICES) {
+  if (g_device_table_count == g_device_table_capacity) {
+    size_t new_cap = g_device_table_capacity ? g_device_table_capacity * 2 : 16;
+    wp_device_data_t **grown =
+        realloc(g_device_table, new_cap * sizeof(*g_device_table));
+    if (grown) {
+      g_device_table = grown;
+      g_device_table_capacity = new_cap;
+    }
+  }
+  if (g_device_table_count < g_device_table_capacity) {
     g_device_table[g_device_table_count++] = data;
     inserted = true;
   }
   pthread_mutex_unlock(&g_device_table_mutex);
 
   if (!inserted) {
+    WP_LOG("create_device_info: failed to grow device table (count=%zu)",
+           g_device_table_count);
     pthread_mutex_destroy(&data->swapchains_mutex);
     pthread_mutex_destroy(&data->queue_family_mutex);
     wp_capture_link_destroy(data->capture_link);
