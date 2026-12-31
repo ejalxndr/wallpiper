@@ -37,8 +37,19 @@
  *    for E_NOINTERFACE. Wine's IMFMediaSource does not implement
  *    IMFMediaSourceEx, leaving Wallpaper Engine's inner pointer NULL and
  *    crashing inside mfmediaengine.dll when CreatePresentationDescriptor is
- *    called. Wrapping the returned IMFMediaSource in a minimal IMFMediaSourceEx
- *    proxy keeps all IMFMediaSource calls working cleanly.
+ *    called. Wrapping the returned IMFMediaSource in an IMFMediaSourceEx proxy
+ *    keeps all IMFMediaSource calls working cleanly.
+ *
+ * 3. Wine's IMFMediaSession matches MENewStream / MEUpdatedStream events to
+ *    topology source nodes by raw pointer comparison against
+ *    IMFMediaStream::GetMediaSource(). Because Wallpaper Engine wraps the
+ *    resolved IMFMediaSource in its own outer IMFMediaSource, Wine's inner
+ *    IMFMediaStream::GetMediaSource() returns the inner source pointer instead
+ *    of the outer pointer stored in the topology node, leaving the stream
+ *    unattached and playback frozen at t=0. Intercepting MENewStream /
+ *    MEUpdatedStream in our source proxy and wrapping the stream so
+ *    GetMediaSource() returns the outer IMFMediaSource pointer (captured from
+ *    BeginGetEvent's state parameter) lets Wine attach and play the stream.
  */
 
 #include "mf_compat.h"
@@ -54,6 +65,18 @@
 #define WP_E_POINTER ((HRESULT)0x80004003)
 #define WP_E_OUTOFMEMORY ((HRESULT)0x8007000E)
 #define WP_MF_OBJECT_MEDIASOURCE 0
+#define WP_ME_NEW_STREAM 205
+#define WP_ME_UPDATED_STREAM 206
+#define WP_VT_UNKNOWN 13
+
+typedef struct {
+  WORD vt;
+  WORD wReserved1;
+  WORD wReserved2;
+  WORD wReserved3;
+  void *punkVal;
+  void *pad;
+} wp_propvariant_t;
 
 static const GUID WP_IID_IUnknown = {
     0x00000000,
@@ -85,6 +108,11 @@ static const GUID WP_IID_IMFMediaSourceEx = {
     0x86d5,
     0x4514,
     {0xa3, 0x94, 0xf5, 0x66, 0x64, 0xf9, 0xf0, 0xd8}};
+static const GUID WP_IID_IMFMediaStream = {
+    0xd182108f,
+    0x4ec6,
+    0x443f,
+    {0xaa, 0x42, 0xa7, 0x11, 0x06, 0xec, 0x82, 0x5f}};
 
 static BOOL guid_eq(const GUID *a, const GUID *b) {
   return a && b && memcmp(a, b, sizeof(GUID)) == 0;
@@ -304,7 +332,19 @@ static void *wrap_bytestream(void *inner) {
   return p;
 }
 
-/* --- IMFMediaSourceEx proxy --- */
+/* --- IMFMediaStream & IMFMediaSourceEx proxies --- */
+
+typedef HRESULT(WINAPI *MFCreateMediaEvent_t)(DWORD met, const GUID *ext,
+                                              HRESULT status,
+                                              const wp_propvariant_t *val,
+                                              void **ppEvent);
+typedef HRESULT(WINAPI *EV_CopyAllItems_t)(void *, void *);
+typedef HRESULT(WINAPI *EV_GetType_t)(void *, DWORD *);
+typedef HRESULT(WINAPI *EV_GetExtendedType_t)(void *, GUID *);
+typedef HRESULT(WINAPI *EV_GetStatus_t)(void *, HRESULT *);
+typedef HRESULT(WINAPI *EV_GetValue_t)(void *, wp_propvariant_t *);
+
+static MFCreateMediaEvent_t real_MFCreateMediaEvent;
 
 typedef HRESULT(WINAPI *MS_GetEvent_t)(void *, DWORD, void **);
 typedef HRESULT(WINAPI *MS_BeginGetEvent_t)(void *, void *, void *);
@@ -318,11 +358,195 @@ typedef HRESULT(WINAPI *MS_Stop_t)(void *);
 typedef HRESULT(WINAPI *MS_Pause_t)(void *);
 typedef HRESULT(WINAPI *MS_Shutdown_t)(void *);
 
+typedef HRESULT(WINAPI *MS_GetSourceAttrs_t)(void *, void **);
+typedef HRESULT(WINAPI *MS_GetStreamAttrs_t)(void *, DWORD, void **);
+typedef HRESULT(WINAPI *MS_SetD3DManager_t)(void *, void *);
+
+typedef HRESULT(WINAPI *MST_GetStreamDesc_t)(void *, void **);
+typedef HRESULT(WINAPI *MST_RequestSample_t)(void *, void *);
+
 typedef struct {
   void **vtbl;
   volatile LONG refcount;
-  void *inner; /* IMFMediaSource * */
+  void *inner;        /* IMFMediaSource * */
+  void *inner_ex;     /* optional IMFMediaSourceEx * if inner supports it */
+  void *outer_source; /* weak IMFMediaSource * seen in BeginGetEvent state */
 } wp_mediasource_proxy_t;
+
+typedef struct {
+  void **vtbl;
+  volatile LONG refcount;
+  void *inner;        /* IMFMediaStream * */
+  void *media_source; /* IMFMediaSource * returned by GetMediaSource (ref'd) */
+} wp_mediastream_proxy_t;
+
+static ULONG WINAPI mst_AddRef(void *self) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return (ULONG)ref_add(&p->refcount, 1);
+}
+
+static ULONG WINAPI mst_Release(void *self) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  LONG rc = ref_add(&p->refcount, -1);
+  if (rc == 0) {
+    if (p->inner) {
+      ((Release_t)VTBL(p->inner)[2])(p->inner);
+    }
+    if (p->media_source) {
+      ((Release_t)VTBL(p->media_source)[2])(p->media_source);
+    }
+    free(p);
+  }
+  return (ULONG)rc;
+}
+
+static HRESULT WINAPI mst_QueryInterface(void *self, const GUID *riid,
+                                         void **ppv) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  if (!ppv) {
+    return WP_E_POINTER;
+  }
+  if (guid_eq(riid, &WP_IID_IUnknown) ||
+      guid_eq(riid, &WP_IID_IMFMediaEventGenerator) ||
+      guid_eq(riid, &WP_IID_IMFMediaStream)) {
+    *ppv = self;
+    mst_AddRef(self);
+    return WP_S_OK;
+  }
+  return ((QI_t)VTBL(p->inner)[0])(p->inner, riid, ppv);
+}
+
+static HRESULT WINAPI mst_GetEvent(void *self, DWORD flags, void **ev) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return ((MS_GetEvent_t)VTBL(p->inner)[3])(p->inner, flags, ev);
+}
+
+static HRESULT WINAPI mst_BeginGetEvent(void *self, void *cb, void *state) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return ((MS_BeginGetEvent_t)VTBL(p->inner)[4])(p->inner, cb, state);
+}
+
+static HRESULT WINAPI mst_EndGetEvent(void *self, void *res, void **ev) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return ((MS_EndGetEvent_t)VTBL(p->inner)[5])(p->inner, res, ev);
+}
+
+static HRESULT WINAPI mst_QueueEvent(void *self, DWORD met, const GUID *ext,
+                                     HRESULT status, const void *val) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return ((MS_QueueEvent_t)VTBL(p->inner)[6])(p->inner, met, ext, status, val);
+}
+
+static HRESULT WINAPI mst_GetMediaSource(void *self, void **ppSource) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  if (!ppSource) {
+    return WP_E_POINTER;
+  }
+  *ppSource = p->media_source;
+  ((AddRef_t)VTBL(p->media_source)[1])(p->media_source);
+  return WP_S_OK;
+}
+
+static HRESULT WINAPI mst_GetStreamDescriptor(void *self, void **ppDesc) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return ((MST_GetStreamDesc_t)VTBL(p->inner)[8])(p->inner, ppDesc);
+}
+
+static HRESULT WINAPI mst_RequestSample(void *self, void *token) {
+  wp_mediastream_proxy_t *p = (wp_mediastream_proxy_t *)self;
+  return ((MST_RequestSample_t)VTBL(p->inner)[9])(p->inner, token);
+}
+
+static void *g_mediastream_vtbl[10] = {
+    (void *)mst_QueryInterface,
+    (void *)mst_AddRef,
+    (void *)mst_Release,
+    (void *)mst_GetEvent,
+    (void *)mst_BeginGetEvent,
+    (void *)mst_EndGetEvent,
+    (void *)mst_QueueEvent,
+    (void *)mst_GetMediaSource,
+    (void *)mst_GetStreamDescriptor,
+    (void *)mst_RequestSample,
+};
+
+static void maybe_wrap_source_event(wp_mediasource_proxy_t *src,
+                                    void **ppEvent) {
+  if (!ppEvent || !*ppEvent) {
+    return;
+  }
+  void *ev = *ppEvent;
+  DWORD met = 0;
+  if (((EV_GetType_t)VTBL(ev)[33])(ev, &met) < 0) {
+    return;
+  }
+  if (met != WP_ME_NEW_STREAM && met != WP_ME_UPDATED_STREAM) {
+    return;
+  }
+  if (!real_MFCreateMediaEvent) {
+    HMODULE mfp = LoadLibraryW(L"mfplat.dll");
+    real_MFCreateMediaEvent =
+        mfp ? (MFCreateMediaEvent_t)(void *)GetProcAddress(mfp,
+                                                           "MFCreateMediaEvent")
+            : NULL;
+    if (!real_MFCreateMediaEvent) {
+      return;
+    }
+  }
+
+  wp_propvariant_t val;
+  memset(&val, 0, sizeof(val));
+  if (((EV_GetValue_t)VTBL(ev)[36])(ev, &val) < 0) {
+    return;
+  }
+  if (val.vt != WP_VT_UNKNOWN || !val.punkVal) {
+    return;
+  }
+  if (VTBL(val.punkVal) == g_mediastream_vtbl) {
+    ((Release_t)VTBL(val.punkVal)[2])(val.punkVal);
+    return;
+  }
+
+  void *stream = NULL;
+  HRESULT hr = ((QI_t)VTBL(val.punkVal)[0])(val.punkVal, &WP_IID_IMFMediaStream,
+                                            &stream);
+  ((Release_t)VTBL(val.punkVal)[2])(val.punkVal);
+  if (hr < 0 || !stream) {
+    return;
+  }
+
+  wp_mediastream_proxy_t *sp = calloc(1, sizeof(*sp));
+  if (!sp) {
+    ((Release_t)VTBL(stream)[2])(stream);
+    return;
+  }
+  sp->vtbl = g_mediastream_vtbl;
+  sp->refcount = 1;
+  sp->inner = stream; /* transfers ref from QI */
+  sp->media_source = src->outer_source ? src->outer_source : (void *)src;
+  ((AddRef_t)VTBL(sp->media_source)[1])(sp->media_source);
+
+  GUID ext;
+  memset(&ext, 0, sizeof(ext));
+  ((EV_GetExtendedType_t)VTBL(ev)[34])(ev, &ext);
+  HRESULT status = WP_S_OK;
+  ((EV_GetStatus_t)VTBL(ev)[35])(ev, &status);
+
+  wp_propvariant_t new_val;
+  memset(&new_val, 0, sizeof(new_val));
+  new_val.vt = WP_VT_UNKNOWN;
+  new_val.punkVal = sp;
+
+  void *new_ev = NULL;
+  hr = real_MFCreateMediaEvent(met, &ext, status, &new_val, &new_ev);
+  mst_Release(sp);
+  if (hr < 0 || !new_ev) {
+    return;
+  }
+  ((EV_CopyAllItems_t)VTBL(ev)[32])(ev, new_ev);
+  ((Release_t)VTBL(ev)[2])(ev);
+  *ppEvent = new_ev;
+}
 
 static ULONG WINAPI ms_AddRef(void *self) {
   wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
@@ -333,6 +557,9 @@ static ULONG WINAPI ms_Release(void *self) {
   wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
   LONG rc = ref_add(&p->refcount, -1);
   if (rc == 0) {
+    if (p->inner_ex) {
+      ((Release_t)VTBL(p->inner_ex)[2])(p->inner_ex);
+    }
     if (p->inner) {
       ((Release_t)VTBL(p->inner)[2])(p->inner);
     }
@@ -360,17 +587,33 @@ static HRESULT WINAPI ms_QueryInterface(void *self, const GUID *riid,
 
 static HRESULT WINAPI ms_GetEvent(void *self, DWORD flags, void **ev) {
   wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
-  return ((MS_GetEvent_t)VTBL(p->inner)[3])(p->inner, flags, ev);
+  HRESULT hr = ((MS_GetEvent_t)VTBL(p->inner)[3])(p->inner, flags, ev);
+  if (hr >= 0) {
+    maybe_wrap_source_event(p, ev);
+  }
+  return hr;
 }
 
 static HRESULT WINAPI ms_BeginGetEvent(void *self, void *cb, void *state) {
   wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
+  if (state && state != self) {
+    void *outer = NULL;
+    if (((QI_t)VTBL(state)[0])(state, &WP_IID_IMFMediaSource, &outer) >= 0 &&
+        outer) {
+      p->outer_source = outer;
+      ((Release_t)VTBL(outer)[2])(outer);
+    }
+  }
   return ((MS_BeginGetEvent_t)VTBL(p->inner)[4])(p->inner, cb, state);
 }
 
 static HRESULT WINAPI ms_EndGetEvent(void *self, void *res, void **ev) {
   wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
-  return ((MS_EndGetEvent_t)VTBL(p->inner)[5])(p->inner, res, ev);
+  HRESULT hr = ((MS_EndGetEvent_t)VTBL(p->inner)[5])(p->inner, res, ev);
+  if (hr >= 0) {
+    maybe_wrap_source_event(p, ev);
+  }
+  return hr;
 }
 
 static HRESULT WINAPI ms_QueueEvent(void *self, DWORD met, const GUID *ext,
@@ -411,7 +654,10 @@ static HRESULT WINAPI ms_Shutdown(void *self) {
 }
 
 static HRESULT WINAPI ms_GetSourceAttributes(void *self, void **attrs) {
-  (void)self;
+  wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
+  if (p->inner_ex) {
+    return ((MS_GetSourceAttrs_t)VTBL(p->inner_ex)[13])(p->inner_ex, attrs);
+  }
   if (attrs) {
     *attrs = NULL;
   }
@@ -420,8 +666,11 @@ static HRESULT WINAPI ms_GetSourceAttributes(void *self, void **attrs) {
 
 static HRESULT WINAPI ms_GetStreamAttributes(void *self, DWORD stream_id,
                                              void **attrs) {
-  (void)self;
-  (void)stream_id;
+  wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
+  if (p->inner_ex) {
+    return ((MS_GetStreamAttrs_t)VTBL(p->inner_ex)[14])(p->inner_ex, stream_id,
+                                                        attrs);
+  }
   if (attrs) {
     *attrs = NULL;
   }
@@ -429,8 +678,10 @@ static HRESULT WINAPI ms_GetStreamAttributes(void *self, DWORD stream_id,
 }
 
 static HRESULT WINAPI ms_SetD3DManager(void *self, void *mgr) {
-  (void)self;
-  (void)mgr;
+  wp_mediasource_proxy_t *p = (wp_mediasource_proxy_t *)self;
+  if (p->inner_ex) {
+    return ((MS_SetD3DManager_t)VTBL(p->inner_ex)[15])(p->inner_ex, mgr);
+  }
   return WP_E_NOTIMPL;
 }
 
@@ -461,23 +712,26 @@ static void maybe_wrap_mediasource(int obj_type, void **ppObject) {
   if (VTBL(obj) == g_mediasource_vtbl) {
     return;
   }
-  void *ex = NULL;
-  if (((QI_t)VTBL(obj)[0])(obj, &WP_IID_IMFMediaSourceEx, &ex) >= 0 && ex) {
-    ((Release_t)VTBL(ex)[2])(ex);
-    return;
-  }
   void *ms = NULL;
   if (((QI_t)VTBL(obj)[0])(obj, &WP_IID_IMFMediaSource, &ms) < 0 || !ms) {
     return;
   }
+  void *ex = NULL;
+  if (((QI_t)VTBL(obj)[0])(obj, &WP_IID_IMFMediaSourceEx, &ex) < 0) {
+    ex = NULL;
+  }
   wp_mediasource_proxy_t *p = calloc(1, sizeof(*p));
   if (!p) {
+    if (ex) {
+      ((Release_t)VTBL(ex)[2])(ex);
+    }
     ((Release_t)VTBL(ms)[2])(ms);
     return;
   }
   p->vtbl = g_mediasource_vtbl;
   p->refcount = 1;
-  p->inner = ms; /* transfers ref from QI */
+  p->inner = ms;    /* transfers ref from QI */
+  p->inner_ex = ex; /* transfers ref from QI if non-NULL */
   ((Release_t)VTBL(obj)[2])(obj);
   *ppObject = p;
 }
