@@ -50,6 +50,17 @@
  *    MEUpdatedStream in our source proxy and wrapping the stream so
  *    GetMediaSource() returns the outer IMFMediaSource pointer (captured from
  *    BeginGetEvent's state parameter) lets Wine attach and play the stream.
+ *
+ * 4. On loop wraparound or seek, Wine's mfmediaengine resets its video frame
+ *    sink (clearing the current sample to NULL) and emits
+ *    MF_MEDIA_ENGINE_EVENT_SEEKING before the first frame of the new loop has
+ *    decoded. If Wallpaper Engine calls TransferVideoFrame in that window,
+ *    Wine's empty-sample fallback blits an uninitialized zero-alpha texture
+ *    over the destination texture, flashing the scene clear color for ~100 ms.
+ *    Wrapping IMFMediaEngineClassFactory / IMFMediaEngineNotify /
+ *    IMFMediaEngineEx to skip TransferVideoFrame between SEEKING/ENDED and the
+ *    next S_OK OnVideoStreamTick preserves the previous decoded frame across
+ *    the loop boundary for a seamless transition.
  */
 
 #include "mf_compat.h"
@@ -68,6 +79,8 @@
 #define WP_ME_NEW_STREAM 205
 #define WP_ME_UPDATED_STREAM 206
 #define WP_VT_UNKNOWN 13
+#define WP_MF_MEDIA_ENGINE_EVENT_SEEKING 16
+#define WP_MF_MEDIA_ENGINE_EVENT_ENDED 19
 
 typedef struct {
   WORD vt;
@@ -113,6 +126,36 @@ static const GUID WP_IID_IMFMediaStream = {
     0x4ec6,
     0x443f,
     {0xaa, 0x42, 0xa7, 0x11, 0x06, 0xec, 0x82, 0x5f}};
+static const GUID WP_CLSID_MFMediaEngineClassFactory = {
+    0xb44392da,
+    0x499b,
+    0x446b,
+    {0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5}};
+static const GUID WP_IID_IMFMediaEngineClassFactory = {
+    0x4d645ace,
+    0x26aa,
+    0x4688,
+    {0x9b, 0xe1, 0xdf, 0x35, 0x16, 0x99, 0x0b, 0x93}};
+static const GUID WP_IID_IMFMediaEngine = {
+    0x98a1b0bb,
+    0x03eb,
+    0x4935,
+    {0xae, 0x7c, 0x93, 0xc1, 0xfa, 0x0e, 0x1c, 0x93}};
+static const GUID WP_IID_IMFMediaEngineEx = {
+    0x83015ead,
+    0xb1e6,
+    0x40d0,
+    {0xa9, 0x8a, 0x37, 0x14, 0x5f, 0xfe, 0x1a, 0xd1}};
+static const GUID WP_IID_IMFMediaEngineNotify = {
+    0xfee7c112,
+    0xe776,
+    0x42b5,
+    {0x9b, 0xbf, 0x00, 0x48, 0x52, 0x4e, 0x2b, 0xd5}};
+static const GUID WP_MF_MEDIA_ENGINE_CALLBACK = {
+    0xc60381b8,
+    0x83a4,
+    0x41f8,
+    {0xa3, 0xd0, 0xde, 0x05, 0x07, 0x68, 0x49, 0xa9}};
 
 static BOOL guid_eq(const GUID *a, const GUID *b) {
   return a && b && memcmp(a, b, sizeof(GUID)) == 0;
@@ -883,16 +926,516 @@ static void *g_resolver_vtbl[10] = {
     (void *)sr_CancelObjectCreation,
 };
 
+/* --- IMFMediaEngineNotify / IMFMediaEngineEx / ClassFactory proxies --- */
+
+typedef HRESULT(WINAPI *ATTR_GetUnknown_t)(void *, const GUID *, const GUID *,
+                                           void **);
+typedef HRESULT(WINAPI *ATTR_SetUnknown_t)(void *, const GUID *, void *);
+typedef HRESULT(WINAPI *MEN_EventNotify_t)(void *, DWORD, ULONG_PTR, DWORD);
+typedef HRESULT(WINAPI *MECF_CreateInstance_t)(void *, DWORD, void *, void **);
+typedef HRESULT(WINAPI *MECF_CreateTimeRange_t)(void *, void **);
+typedef HRESULT(WINAPI *MECF_CreateError_t)(void *, void **);
+
+typedef struct {
+  void **vtbl;
+  volatile LONG refcount;
+  void *inner; /* IMFMediaEngineNotify * */
+  volatile LONG awaiting_frame;
+} wp_menotify_proxy_t;
+
+static ULONG WINAPI men_AddRef(void *self) {
+  wp_menotify_proxy_t *p = (wp_menotify_proxy_t *)self;
+  return (ULONG)ref_add(&p->refcount, 1);
+}
+
+static ULONG WINAPI men_Release(void *self) {
+  wp_menotify_proxy_t *p = (wp_menotify_proxy_t *)self;
+  LONG rc = ref_add(&p->refcount, -1);
+  if (rc == 0) {
+    if (p->inner) {
+      ((Release_t)VTBL(p->inner)[2])(p->inner);
+    }
+    free(p);
+  }
+  return (ULONG)rc;
+}
+
+static HRESULT WINAPI men_QueryInterface(void *self, const GUID *riid,
+                                         void **ppv) {
+  wp_menotify_proxy_t *p = (wp_menotify_proxy_t *)self;
+  if (!ppv) {
+    return WP_E_POINTER;
+  }
+  if (guid_eq(riid, &WP_IID_IUnknown) ||
+      guid_eq(riid, &WP_IID_IMFMediaEngineNotify)) {
+    *ppv = self;
+    men_AddRef(self);
+    return WP_S_OK;
+  }
+  return ((QI_t)VTBL(p->inner)[0])(p->inner, riid, ppv);
+}
+
+static HRESULT WINAPI men_EventNotify(void *self, DWORD event, ULONG_PTR param1,
+                                      DWORD param2) {
+  wp_menotify_proxy_t *p = (wp_menotify_proxy_t *)self;
+  if (event == WP_MF_MEDIA_ENGINE_EVENT_SEEKING ||
+      event == WP_MF_MEDIA_ENGINE_EVENT_ENDED) {
+    InterlockedCompareExchange(&p->awaiting_frame, 1, 0);
+  }
+  return ((MEN_EventNotify_t)VTBL(p->inner)[3])(p->inner, event, param1,
+                                                param2);
+}
+
+static void *g_menotify_vtbl[4] = {
+    (void *)men_QueryInterface,
+    (void *)men_AddRef,
+    (void *)men_Release,
+    (void *)men_EventNotify,
+};
+
+typedef struct {
+  void **vtbl;
+  volatile LONG refcount;
+  void *inner;                 /* IMFMediaEngine * */
+  void *inner_ex;              /* IMFMediaEngineEx * (optional) */
+  wp_menotify_proxy_t *notify; /* optional, ref'd */
+} wp_mediaengine_proxy_t;
+
+static ULONG WINAPI me_AddRef(void *self) {
+  wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;
+  return (ULONG)ref_add(&p->refcount, 1);
+}
+
+static ULONG WINAPI me_Release(void *self) {
+  wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;
+  LONG rc = ref_add(&p->refcount, -1);
+  if (rc == 0) {
+    if (p->notify) {
+      men_Release(p->notify);
+    }
+    if (p->inner_ex) {
+      ((Release_t)VTBL(p->inner_ex)[2])(p->inner_ex);
+    }
+    if (p->inner) {
+      ((Release_t)VTBL(p->inner)[2])(p->inner);
+    }
+    free(p);
+  }
+  return (ULONG)rc;
+}
+
+static HRESULT WINAPI me_QueryInterface(void *self, const GUID *riid,
+                                        void **ppv) {
+  wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;
+  if (!ppv) {
+    return WP_E_POINTER;
+  }
+  if (guid_eq(riid, &WP_IID_IUnknown) ||
+      guid_eq(riid, &WP_IID_IMFMediaEngine) ||
+      (p->inner_ex && guid_eq(riid, &WP_IID_IMFMediaEngineEx))) {
+    *ppv = self;
+    me_AddRef(self);
+    return WP_S_OK;
+  }
+  return ((QI_t)VTBL(p->inner)[0])(p->inner, riid, ppv);
+}
+
+#define ME_FWD0(slot, ret, fld)                                                \
+  static ret WINAPI me_s##slot(void *self) {                                   \
+    wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;                \
+    typedef ret(WINAPI * fn_t)(void *);                                        \
+    return ((fn_t)VTBL(p->fld)[slot])(p->fld);                                 \
+  }
+#define ME_FWD1(slot, ret, t1, fld)                                            \
+  static ret WINAPI me_s##slot(void *self, t1 a1) {                            \
+    wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;                \
+    typedef ret(WINAPI * fn_t)(void *, t1);                                    \
+    return ((fn_t)VTBL(p->fld)[slot])(p->fld, a1);                             \
+  }
+#define ME_FWD2(slot, ret, t1, t2, fld)                                        \
+  static ret WINAPI me_s##slot(void *self, t1 a1, t2 a2) {                     \
+    wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;                \
+    typedef ret(WINAPI * fn_t)(void *, t1, t2);                                \
+    return ((fn_t)VTBL(p->fld)[slot])(p->fld, a1, a2);                         \
+  }
+#define ME_FWD3(slot, ret, t1, t2, t3, fld)                                    \
+  static ret WINAPI me_s##slot(void *self, t1 a1, t2 a2, t3 a3) {              \
+    wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;                \
+    typedef ret(WINAPI * fn_t)(void *, t1, t2, t3);                            \
+    return ((fn_t)VTBL(p->fld)[slot])(p->fld, a1, a2, a3);                     \
+  }
+
+ME_FWD1(3, HRESULT, void *, inner)
+ME_FWD1(4, HRESULT, DWORD, inner)
+ME_FWD1(5, HRESULT, void *, inner)
+ME_FWD1(6, HRESULT, void *, inner)
+ME_FWD1(7, HRESULT, void *, inner)
+ME_FWD0(8, USHORT, inner)
+ME_FWD0(9, DWORD, inner)
+ME_FWD1(10, HRESULT, DWORD, inner)
+ME_FWD1(11, HRESULT, void *, inner)
+ME_FWD0(12, HRESULT, inner)
+ME_FWD2(13, HRESULT, void *, void *, inner)
+ME_FWD0(14, USHORT, inner)
+ME_FWD0(15, BOOL, inner)
+ME_FWD0(16, double, inner)
+ME_FWD1(17, HRESULT, double, inner)
+ME_FWD0(18, double, inner)
+ME_FWD0(19, double, inner)
+ME_FWD0(20, BOOL, inner)
+ME_FWD0(21, double, inner)
+ME_FWD1(22, HRESULT, double, inner)
+ME_FWD0(23, double, inner)
+ME_FWD1(24, HRESULT, double, inner)
+ME_FWD1(25, HRESULT, void *, inner)
+ME_FWD1(26, HRESULT, void *, inner)
+ME_FWD0(27, BOOL, inner)
+ME_FWD0(28, BOOL, inner)
+ME_FWD1(29, HRESULT, BOOL, inner)
+ME_FWD0(30, BOOL, inner)
+ME_FWD1(31, HRESULT, BOOL, inner)
+ME_FWD0(32, HRESULT, inner)
+ME_FWD0(33, HRESULT, inner)
+ME_FWD0(34, BOOL, inner)
+ME_FWD1(35, HRESULT, BOOL, inner)
+ME_FWD0(36, double, inner)
+ME_FWD1(37, HRESULT, double, inner)
+ME_FWD0(38, BOOL, inner)
+ME_FWD0(39, BOOL, inner)
+ME_FWD2(40, HRESULT, void *, void *, inner)
+ME_FWD2(41, HRESULT, void *, void *, inner)
+ME_FWD0(42, HRESULT, inner)
+
+static HRESULT WINAPI me_TransferVideoFrame(void *self, void *surface,
+                                            const void *src, const void *dst,
+                                            const void *border) {
+  wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;
+  if (p->notify && p->notify->awaiting_frame) {
+    return WP_S_OK;
+  }
+  typedef HRESULT(WINAPI * fn_t)(void *, void *, const void *, const void *,
+                                 const void *);
+  return ((fn_t)VTBL(p->inner)[43])(p->inner, surface, src, dst, border);
+}
+
+static HRESULT WINAPI me_OnVideoStreamTick(void *self, LONGLONG *pts) {
+  wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;
+  typedef HRESULT(WINAPI * fn_t)(void *, LONGLONG *);
+  HRESULT hr = ((fn_t)VTBL(p->inner)[44])(p->inner, pts);
+  if (hr == WP_S_OK && p->notify) {
+    InterlockedCompareExchange(&p->notify->awaiting_frame, 0, 1);
+  }
+  return hr;
+}
+
+static HRESULT WINAPI me_SetSourceFromByteStream(void *self, void *stream,
+                                                 void *url) {
+  wp_mediaengine_proxy_t *p = (wp_mediaengine_proxy_t *)self;
+  typedef HRESULT(WINAPI * fn_t)(void *, void *, void *);
+  void *wrapped = wrap_bytestream(stream);
+  HRESULT hr = ((fn_t)VTBL(p->inner_ex)[45])(p->inner_ex,
+                                             wrapped ? wrapped : stream, url);
+  if (wrapped) {
+    bs_Release(wrapped);
+  }
+  return hr;
+}
+
+ME_FWD2(46, HRESULT, DWORD, void *, inner_ex)
+ME_FWD3(47, HRESULT, const void *, const void *, const void *, inner_ex)
+ME_FWD0(48, double, inner_ex)
+ME_FWD1(49, HRESULT, double, inner_ex)
+ME_FWD1(50, BOOL, double, inner_ex)
+ME_FWD1(51, HRESULT, BOOL, inner_ex)
+ME_FWD1(52, HRESULT, void *, inner_ex)
+ME_FWD2(53, HRESULT, const void *, void *, inner_ex)
+ME_FWD1(54, HRESULT, void *, inner_ex)
+ME_FWD3(55, HRESULT, DWORD, const void *, void *, inner_ex)
+ME_FWD2(56, HRESULT, DWORD, void *, inner_ex)
+ME_FWD2(57, HRESULT, DWORD, BOOL, inner_ex)
+ME_FWD0(58, HRESULT, inner_ex)
+ME_FWD1(59, HRESULT, void *, inner_ex)
+ME_FWD2(60, HRESULT, void *, BOOL, inner_ex)
+ME_FWD2(61, HRESULT, void *, BOOL, inner_ex)
+ME_FWD0(62, HRESULT, inner_ex)
+ME_FWD1(63, HRESULT, double, inner_ex)
+ME_FWD1(64, HRESULT, void *, inner_ex)
+ME_FWD0(65, HRESULT, inner_ex)
+ME_FWD0(66, BOOL, inner_ex)
+ME_FWD1(67, HRESULT, void *, inner_ex)
+ME_FWD1(68, HRESULT, DWORD, inner_ex)
+ME_FWD1(69, HRESULT, void *, inner_ex)
+ME_FWD1(70, HRESULT, DWORD, inner_ex)
+ME_FWD1(71, HRESULT, BOOL, inner_ex)
+ME_FWD1(72, HRESULT, void *, inner_ex)
+ME_FWD1(73, HRESULT, BOOL, inner_ex)
+ME_FWD1(74, HRESULT, void *, inner_ex)
+ME_FWD1(75, HRESULT, UINT32, inner_ex)
+ME_FWD1(76, HRESULT, void *, inner_ex)
+ME_FWD1(77, HRESULT, UINT32, inner_ex)
+ME_FWD1(78, HRESULT, void *, inner_ex)
+ME_FWD1(79, HRESULT, BOOL, inner_ex)
+ME_FWD2(80, HRESULT, double, DWORD, inner_ex)
+ME_FWD1(81, HRESULT, BOOL, inner_ex)
+
+static void *g_mediaengine_vtbl[82] = {
+    (void *)me_QueryInterface,
+    (void *)me_AddRef,
+    (void *)me_Release,
+    (void *)me_s3,
+    (void *)me_s4,
+    (void *)me_s5,
+    (void *)me_s6,
+    (void *)me_s7,
+    (void *)me_s8,
+    (void *)me_s9,
+    (void *)me_s10,
+    (void *)me_s11,
+    (void *)me_s12,
+    (void *)me_s13,
+    (void *)me_s14,
+    (void *)me_s15,
+    (void *)me_s16,
+    (void *)me_s17,
+    (void *)me_s18,
+    (void *)me_s19,
+    (void *)me_s20,
+    (void *)me_s21,
+    (void *)me_s22,
+    (void *)me_s23,
+    (void *)me_s24,
+    (void *)me_s25,
+    (void *)me_s26,
+    (void *)me_s27,
+    (void *)me_s28,
+    (void *)me_s29,
+    (void *)me_s30,
+    (void *)me_s31,
+    (void *)me_s32,
+    (void *)me_s33,
+    (void *)me_s34,
+    (void *)me_s35,
+    (void *)me_s36,
+    (void *)me_s37,
+    (void *)me_s38,
+    (void *)me_s39,
+    (void *)me_s40,
+    (void *)me_s41,
+    (void *)me_s42,
+    (void *)me_TransferVideoFrame,
+    (void *)me_OnVideoStreamTick,
+    (void *)me_SetSourceFromByteStream,
+    (void *)me_s46,
+    (void *)me_s47,
+    (void *)me_s48,
+    (void *)me_s49,
+    (void *)me_s50,
+    (void *)me_s51,
+    (void *)me_s52,
+    (void *)me_s53,
+    (void *)me_s54,
+    (void *)me_s55,
+    (void *)me_s56,
+    (void *)me_s57,
+    (void *)me_s58,
+    (void *)me_s59,
+    (void *)me_s60,
+    (void *)me_s61,
+    (void *)me_s62,
+    (void *)me_s63,
+    (void *)me_s64,
+    (void *)me_s65,
+    (void *)me_s66,
+    (void *)me_s67,
+    (void *)me_s68,
+    (void *)me_s69,
+    (void *)me_s70,
+    (void *)me_s71,
+    (void *)me_s72,
+    (void *)me_s73,
+    (void *)me_s74,
+    (void *)me_s75,
+    (void *)me_s76,
+    (void *)me_s77,
+    (void *)me_s78,
+    (void *)me_s79,
+    (void *)me_s80,
+    (void *)me_s81,
+};
+
+typedef struct {
+  void **vtbl;
+  volatile LONG refcount;
+  void *inner; /* IMFMediaEngineClassFactory * */
+} wp_mefactory_proxy_t;
+
+static ULONG WINAPI mecf_AddRef(void *self) {
+  wp_mefactory_proxy_t *p = (wp_mefactory_proxy_t *)self;
+  return (ULONG)ref_add(&p->refcount, 1);
+}
+
+static ULONG WINAPI mecf_Release(void *self) {
+  wp_mefactory_proxy_t *p = (wp_mefactory_proxy_t *)self;
+  LONG rc = ref_add(&p->refcount, -1);
+  if (rc == 0) {
+    if (p->inner) {
+      ((Release_t)VTBL(p->inner)[2])(p->inner);
+    }
+    free(p);
+  }
+  return (ULONG)rc;
+}
+
+static HRESULT WINAPI mecf_QueryInterface(void *self, const GUID *riid,
+                                          void **ppv) {
+  wp_mefactory_proxy_t *p = (wp_mefactory_proxy_t *)self;
+  if (!ppv) {
+    return WP_E_POINTER;
+  }
+  if (guid_eq(riid, &WP_IID_IUnknown) ||
+      guid_eq(riid, &WP_IID_IMFMediaEngineClassFactory)) {
+    *ppv = self;
+    mecf_AddRef(self);
+    return WP_S_OK;
+  }
+  return ((QI_t)VTBL(p->inner)[0])(p->inner, riid, ppv);
+}
+
+static HRESULT WINAPI mecf_CreateInstance(void *self, DWORD flags, void *attrs,
+                                          void **ppEngine) {
+  wp_mefactory_proxy_t *p = (wp_mefactory_proxy_t *)self;
+  wp_menotify_proxy_t *np = NULL;
+
+  if (attrs) {
+    void *cb = NULL;
+    if (((ATTR_GetUnknown_t)VTBL(attrs)[17])(
+            attrs, &WP_MF_MEDIA_ENGINE_CALLBACK, &WP_IID_IMFMediaEngineNotify,
+            &cb) >= 0 &&
+        cb) {
+      np = calloc(1, sizeof(*np));
+      if (np) {
+        np->vtbl = g_menotify_vtbl;
+        np->refcount = 1;
+        np->inner = cb; /* transfers ref from GetUnknown */
+        ((ATTR_SetUnknown_t)VTBL(attrs)[27])(attrs,
+                                             &WP_MF_MEDIA_ENGINE_CALLBACK, np);
+      } else {
+        ((Release_t)VTBL(cb)[2])(cb);
+      }
+    }
+  }
+
+  void *inner_me = NULL;
+  HRESULT hr = ((MECF_CreateInstance_t)VTBL(p->inner)[3])(p->inner, flags,
+                                                          attrs, &inner_me);
+
+  if (np && attrs) {
+    ((ATTR_SetUnknown_t)VTBL(attrs)[27])(attrs, &WP_MF_MEDIA_ENGINE_CALLBACK,
+                                         np->inner);
+  }
+
+  if (hr < 0 || !inner_me || !ppEngine) {
+    if (np) {
+      men_Release(np);
+    }
+    if (inner_me) {
+      ((Release_t)VTBL(inner_me)[2])(inner_me);
+    }
+    return hr;
+  }
+
+  wp_mediaengine_proxy_t *me = calloc(1, sizeof(*me));
+  if (!me) {
+    if (np) {
+      men_Release(np);
+    }
+    *ppEngine = inner_me;
+    return hr;
+  }
+  me->vtbl = g_mediaengine_vtbl;
+  me->refcount = 1;
+  me->inner = inner_me;
+  me->notify = np; /* transfers ref */
+  if (((QI_t)VTBL(inner_me)[0])(inner_me, &WP_IID_IMFMediaEngineEx,
+                                &me->inner_ex) < 0) {
+    me->inner_ex = NULL;
+  }
+  *ppEngine = me;
+  return hr;
+}
+
+static HRESULT WINAPI mecf_CreateTimeRange(void *self, void **ppRange) {
+  wp_mefactory_proxy_t *p = (wp_mefactory_proxy_t *)self;
+  return ((MECF_CreateTimeRange_t)VTBL(p->inner)[4])(p->inner, ppRange);
+}
+
+static HRESULT WINAPI mecf_CreateError(void *self, void **ppError) {
+  wp_mefactory_proxy_t *p = (wp_mefactory_proxy_t *)self;
+  return ((MECF_CreateError_t)VTBL(p->inner)[5])(p->inner, ppError);
+}
+
+static void *g_mefactory_vtbl[6] = {
+    (void *)mecf_QueryInterface,  (void *)mecf_AddRef,
+    (void *)mecf_Release,         (void *)mecf_CreateInstance,
+    (void *)mecf_CreateTimeRange, (void *)mecf_CreateError,
+};
+
 /* --- Export hooks --- */
 
 typedef HRESULT(WINAPI *MFCreateSourceReaderFromByteStream_t)(void *stream,
                                                               void *attrs,
                                                               void **reader);
 typedef HRESULT(WINAPI *MFCreateSourceResolver_t)(void **resolver);
+typedef HRESULT(WINAPI *CoCreateInstance_t)(const GUID *rclsid, void *outer,
+                                            DWORD clsctx, const GUID *riid,
+                                            void **ppv);
 
 static MFCreateSourceReaderFromByteStream_t
     real_MFCreateSourceReaderFromByteStream;
 static MFCreateSourceResolver_t real_MFCreateSourceResolver;
+static CoCreateInstance_t real_CoCreateInstance;
+
+static HRESULT WINAPI fake_CoCreateInstance(const GUID *rclsid, void *outer,
+                                            DWORD clsctx, const GUID *riid,
+                                            void **ppv) {
+  if (!real_CoCreateInstance) {
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    real_CoCreateInstance = ole ? (CoCreateInstance_t)(void *)GetProcAddress(
+                                      ole, "CoCreateInstance")
+                                : NULL;
+    if (!real_CoCreateInstance) {
+      return (HRESULT)0x8007007F;
+    }
+  }
+  HRESULT hr = real_CoCreateInstance(rclsid, outer, clsctx, riid, ppv);
+  if (hr < 0 || !ppv || !*ppv || !rclsid || !riid) {
+    return hr;
+  }
+  if (!guid_eq(rclsid, &WP_CLSID_MFMediaEngineClassFactory)) {
+    return hr;
+  }
+  if (!guid_eq(riid, &WP_IID_IMFMediaEngineClassFactory) &&
+      !guid_eq(riid, &WP_IID_IUnknown)) {
+    return hr;
+  }
+  void *cf = NULL;
+  if (((QI_t)VTBL(*ppv)[0])(*ppv, &WP_IID_IMFMediaEngineClassFactory, &cf) <
+          0 ||
+      !cf) {
+    return hr;
+  }
+  wp_mefactory_proxy_t *p = calloc(1, sizeof(*p));
+  if (!p) {
+    ((Release_t)VTBL(cf)[2])(cf);
+    return hr;
+  }
+  p->vtbl = g_mefactory_vtbl;
+  p->refcount = 1;
+  p->inner = cf; /* transfers ref from QI */
+  ((Release_t)VTBL(*ppv)[2])(*ppv);
+  *ppv = p;
+  return hr;
+}
 
 static HRESULT WINAPI fake_MFCreateSourceReaderFromByteStream(void *stream,
                                                               void *attrs,
@@ -986,8 +1529,18 @@ void install_mf_compat_hooks(void) {
     }
   }
 
+  BOOL co_hooked =
+      patch_delay_iat(exe, "ole32.dll", "CoCreateInstance",
+                      (FARPROC)(void *)fake_CoCreateInstance) != NULL;
+  FARPROC iat_co = patch_iat(exe, "ole32.dll", "CoCreateInstance",
+                             (FARPROC)(void *)fake_CoCreateInstance);
+  if (iat_co) {
+    real_CoCreateInstance = (CoCreateInstance_t)(void *)iat_co;
+    co_hooked = TRUE;
+  }
+
   char buf[128];
-  wsprintfA(buf, "mf_compat: SourceReader=%d SourceResolver=%d",
-            sr_hooked ? 1 : 0, res_hooked ? 1 : 0);
+  wsprintfA(buf, "mf_compat: SourceReader=%d SourceResolver=%d CoCreate=%d",
+            sr_hooked ? 1 : 0, res_hooked ? 1 : 0, co_hooked ? 1 : 0);
   debug_log(buf);
 }
