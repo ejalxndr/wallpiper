@@ -931,22 +931,44 @@ void CaptureCoordinator::handleNativeVideoSettings(
 
 /* Gives each screen the native video of the Wallpaper Engine monitor that
  * corresponds to it: the one in the same cell of the monitor grid, where
- * screens are ranked by position. A lone screen shows the lowest-numbered
- * monitor's. Each distinct video plays its audio from one screen only. */
+ * overlapping horizontal/vertical screen spans share a column/row (matching
+ * Wallpaper Engine's monitormap even when side-by-side monitors aren't
+ * top-aligned or stacked monitors aren't left-aligned). A lone screen shows
+ * the lowest-numbered monitor's. Each distinct video plays its audio from one
+ * screen only. */
 void CaptureCoordinator::applyNativeVideos() {
-  std::vector<int> xs, ys;
+  struct AxisSpan {
+    int start;
+    int end;
+  };
+  std::vector<AxisSpan> xSpans, ySpans;
   for (auto *item : m_items) {
     QScreen *screen = item->window() ? item->window()->screen() : nullptr;
     if (screen) {
-      xs.push_back(screen->geometry().x());
-      ys.push_back(screen->geometry().y());
+      QRect geom = screen->geometry();
+      xSpans.push_back({geom.x(), geom.x() + std::max(1, geom.width())});
+      ySpans.push_back({geom.y(), geom.y() + std::max(1, geom.height())});
     }
   }
-  auto rankOf = [](std::vector<int> values, int value) {
-    std::sort(values.begin(), values.end());
-    values.erase(std::unique(values.begin(), values.end()), values.end());
-    return static_cast<int>(
-        std::lower_bound(values.begin(), values.end(), value) - values.begin());
+  auto rankOf = [](std::vector<AxisSpan> spans, int start) {
+    std::sort(spans.begin(), spans.end(),
+              [](const AxisSpan &a, const AxisSpan &b) {
+                return a.start != b.start ? a.start < b.start : a.end < b.end;
+              });
+    int rank = -1;
+    int clusterMinEnd = 0;
+    for (const auto &span : spans) {
+      if (rank < 0 || span.start >= clusterMinEnd) {
+        ++rank;
+        clusterMinEnd = span.end;
+      } else if (span.end < clusterMinEnd) {
+        clusterMinEnd = span.end;
+      }
+      if (span.start == start) {
+        return rank;
+      }
+    }
+    return 0;
   };
 
   std::vector<QUrl> audible;
@@ -968,8 +990,8 @@ void CaptureCoordinator::applyNativeVideos() {
       }
     } else if (QScreen *screen =
                    item->window() ? item->window()->screen() : nullptr) {
-      int col = rankOf(xs, screen->geometry().x());
-      int row = rankOf(ys, screen->geometry().y());
+      int col = rankOf(xSpans, screen->geometry().x());
+      int row = rankOf(ySpans, screen->geometry().y());
       for (const auto &[index, candidate] : m_nativeVideos) {
         if (candidate.monitor.col == col && candidate.monitor.row == row) {
           video = &candidate;
