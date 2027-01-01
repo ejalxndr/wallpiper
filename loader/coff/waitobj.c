@@ -145,13 +145,6 @@ static DWORD WINAPI wait_thread_proc(LPVOID param) {
         break;
       }
 
-      DWORD exit_code = 0;
-      BOOL got_exit_code = GetExitCodeProcess(w->target, &exit_code);
-      wsprintfA(logbuf,
-                "waiter_thread_proc: GetExitCodeProcess=%d exitCode=%lu",
-                got_exit_code, (unsigned long)exit_code);
-      debug_log(logbuf);
-
       debug_log("waiter_thread_proc: calling callback (signaled)");
       w->callback(w->context, FALSE);
       debug_log("waiter_thread_proc: callback returned (signaled)");
