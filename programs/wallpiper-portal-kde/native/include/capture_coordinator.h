@@ -46,6 +46,7 @@ namespace WallpiperKde {
 
 class CaptureSocket;
 class CtlListener;
+class NativeWindowWatcher;
 class WallpaperCaptureItem;
 
 class CaptureCoordinator : public QObject {
@@ -58,6 +59,7 @@ public:
   void setNativeVideoSupported(bool supported);
   void reevaluateActiveItem();
   bool captureChannel(uint32_t channel, const QString &path, QString &err);
+  std::optional<uint32_t> channelForScreen(const QScreen *screen) const;
 
 protected:
   bool eventFilter(QObject *watched, QEvent *event) override;
@@ -157,6 +159,7 @@ private:
   std::atomic<uint32_t> m_mouseButtons{0};
   std::atomic<uint32_t> m_leftPressSeq{0};
   std::atomic<uint32_t> m_leftReleaseSeq{0};
+  NativeWindowWatcher *m_nativeWindowWatcher = nullptr;
 };
 
 } // namespace WallpiperKde

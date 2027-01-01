@@ -26,6 +26,7 @@
 #include "capture_item.h"
 #include "capture_socket.h"
 #include "ctl_listener.h"
+#include "native_window_watcher.h"
 #include "x11_output_lookup.h"
 
 #include <QCursor>
@@ -237,6 +238,8 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
   m_cursorTimer->setInterval(kCursorSampleIntervalMs);
   m_cursorTimer->setTimerType(Qt::PreciseTimer);
   connect(m_cursorTimer, &QTimer::timeout, this, [this]() { sampleCursor(); });
+
+  m_nativeWindowWatcher = new NativeWindowWatcher(this, this);
 }
 
 double CaptureCoordinator::screenScale(QScreen *screen,
@@ -468,6 +471,21 @@ void CaptureCoordinator::reevaluateActiveItem() {
 WallpaperCaptureItem *CaptureCoordinator::channelItem(uint32_t channel) const {
   auto it = m_channelItems.find(channel);
   return it == m_channelItems.end() ? nullptr : it->second;
+}
+
+std::optional<uint32_t>
+CaptureCoordinator::channelForScreen(const QScreen *screen) const {
+  if (!screen) {
+    return std::nullopt;
+  }
+  for (const auto &[channel, item] : m_channelItems) {
+    QScreen *itemScreen =
+        item && item->window() ? item->window()->screen() : nullptr;
+    if (itemScreen == screen) {
+      return channel;
+    }
+  }
+  return std::nullopt;
 }
 
 WallpaperCaptureItem *
