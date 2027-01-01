@@ -28,7 +28,24 @@
 
 #include <EGL/eglext.h>
 #include <drm_fourcc.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
+#include <xf86drm.h>
+
+#ifndef EGL_DEVICE_EXT
+#define EGL_DEVICE_EXT 0x322C
+#endif
+#ifndef EGL_DRM_DEVICE_FILE_EXT
+#define EGL_DRM_DEVICE_FILE_EXT 0x3233
+#endif
+#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
+#endif
+
+typedef EGLBoolean (*EglQueryDisplayAttribEXTFunc)(EGLDisplay, EGLint,
+                                                   EGLAttrib *);
+typedef const char *(*EglQueryDeviceStringEXTFunc)(EGLDeviceEXT, EGLint);
 
 typedef EGLImageKHR (*EglCreateImageKHRFunc)(EGLDisplay, EGLContext, EGLenum,
                                              EGLClientBuffer, const EGLint *);
@@ -71,6 +88,62 @@ EGLDisplay wallpiper_egl_get_display(CoglContext *cogl_context) {
 #else
   return cogl_context_get_egl_display(cogl_context);
 #endif
+}
+
+gboolean wallpiper_egl_get_render_node(EGLDisplay egl_display,
+                                       unsigned int *major_out,
+                                       unsigned int *minor_out) {
+  if (egl_display == EGL_NO_DISPLAY || !major_out || !minor_out) {
+    return FALSE;
+  }
+
+  EglQueryDisplayAttribEXTFunc query_display_attrib =
+      (EglQueryDisplayAttribEXTFunc)eglGetProcAddress(
+          "eglQueryDisplayAttribEXT");
+  EglQueryDeviceStringEXTFunc query_device_string =
+      (EglQueryDeviceStringEXTFunc)eglGetProcAddress("eglQueryDeviceStringEXT");
+  if (!query_display_attrib || !query_device_string) {
+    return FALSE;
+  }
+
+  EGLAttrib device_attrib = 0;
+  if (!query_display_attrib(egl_display, EGL_DEVICE_EXT, &device_attrib)) {
+    return FALSE;
+  }
+  EGLDeviceEXT device = (EGLDeviceEXT)device_attrib;
+
+  const char *path = query_device_string(device, EGL_DRM_RENDER_NODE_FILE_EXT);
+  gboolean from_primary = FALSE;
+  if (!path) {
+    path = query_device_string(device, EGL_DRM_DEVICE_FILE_EXT);
+    from_primary = TRUE;
+  }
+  if (!path) {
+    return FALSE;
+  }
+
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return FALSE;
+  }
+
+  if (from_primary) {
+    drmDevicePtr drm_dev = NULL;
+    if (drmGetDeviceFromDevId(st.st_rdev, 0, &drm_dev) == 0 && drm_dev) {
+      if ((drm_dev->available_nodes & (1 << DRM_NODE_RENDER)) &&
+          drm_dev->nodes[DRM_NODE_RENDER]) {
+        struct stat rst;
+        if (stat(drm_dev->nodes[DRM_NODE_RENDER], &rst) == 0) {
+          st = rst;
+        }
+      }
+      drmFreeDevice(&drm_dev);
+    }
+  }
+
+  *major_out = major(st.st_rdev);
+  *minor_out = minor(st.st_rdev);
+  return TRUE;
 }
 
 void wallpiper_egl_wait_sync_fd(EGLDisplay egl_display, int sync_fd) {
