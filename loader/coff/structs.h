@@ -147,6 +147,28 @@ typedef struct _NOTIFYICONDATAW {
   HICON hBalloonIcon;
 } NOTIFYICONDATAW, *PNOTIFYICONDATAW;
 
+#define CCHDEVICENAME 32
+
+typedef struct tagMONITORINFOEXW {
+  DWORD cbSize;
+  RECT rcMonitor;
+  RECT rcWork;
+  DWORD dwFlags;
+  WCHAR szDevice[CCHDEVICENAME];
+} MONITORINFOEXW, *LPMONITORINFOEXW;
+
+#define DISPLAY_DEVICE_ACTIVE 0x00000001u
+#define DISPLAY_DEVICE_PRIMARY_DEVICE 0x00000004u
+
+typedef struct _DISPLAY_DEVICEW {
+  DWORD cb;
+  WCHAR DeviceName[CCHDEVICENAME];
+  WCHAR DeviceString[128];
+  DWORD StateFlags;
+  WCHAR DeviceID[128];
+  WCHAR DeviceKey[128];
+} DISPLAY_DEVICEW, *PDISPLAY_DEVICEW;
+
 typedef struct tagWNDCLASSEXW {
   UINT cbSize;
   UINT style;

@@ -162,7 +162,7 @@ typedef struct _STARTUPINFOA *LPSTARTUPINFOA;
 typedef struct _STARTUPINFOW *LPSTARTUPINFOW;
 typedef DWORD *LPDWORD;
 typedef DWORD *PDWORD;
-typedef DWORD *PDWORD_PTR;
+typedef DWORD_PTR *PDWORD_PTR;
 typedef LONG *PLONG;
 typedef BOOL *LPBOOL;
 
