@@ -31,8 +31,175 @@
 #include "mutter_private.h"
 #include "portal_state.h"
 #include "protocol.h"
+#include "wallpaper_content.h"
 
 static WallpiperPortalState *portal_state = NULL;
+
+static CoglTexture *find_active_texture_for_monitor(WallpiperPortalState *state,
+                                                    gint32 monitor_x,
+                                                    gint32 monitor_y) {
+  for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
+    WallpiperCaptureChannel *ch = &state->channels[i];
+    if (!ch->active || ch->monitor.x != monitor_x ||
+        ch->monitor.y != monitor_y) {
+      continue;
+    }
+    if (ch->current_slot_idx < 0 ||
+        ch->current_slot_idx >= WP_CAPTURE_SLOT_COUNT) {
+      continue;
+    }
+    WallpiperCaptureSlot *slot = &ch->slots[ch->current_slot_idx];
+    if (slot->used && slot->texture) {
+      return slot->texture;
+    }
+  }
+  return NULL;
+}
+
+static void on_mirror_actor_destroy(ClutterActor *actor, gpointer user_data) {
+  (void)actor;
+  WallpiperMirrorEntry *entry = user_data;
+  if (entry->state) {
+    entry->state->mirrors = g_list_remove(entry->state->mirrors, entry);
+  }
+  entry->actor = NULL;
+  entry->destroy_handler_id = 0;
+  g_clear_object(&entry->content);
+  g_free(entry);
+}
+
+void wallpiper_portal_mirrors_update_monitor(WallpiperPortalState *state,
+                                             gint32 monitor_x, gint32 monitor_y,
+                                             CoglTexture *texture) {
+  if (!state)
+    return;
+
+  for (GList *l = state->mirrors; l; l = l->next) {
+    WallpiperMirrorEntry *entry = l->data;
+    if (entry->monitor_x != monitor_x || entry->monitor_y != monitor_y)
+      continue;
+    wallpiper_wallpaper_content_set_texture(entry->content, texture);
+    if (texture) {
+      clutter_actor_show(entry->actor);
+    } else {
+      clutter_actor_hide(entry->actor);
+    }
+  }
+}
+
+static void destroy_all_mirrors(WallpiperPortalState *state) {
+  while (state->mirrors) {
+    WallpiperMirrorEntry *entry = state->mirrors->data;
+    state->mirrors = g_list_delete_link(state->mirrors, state->mirrors);
+    if (entry->actor && entry->destroy_handler_id) {
+      g_signal_handler_disconnect(entry->actor, entry->destroy_handler_id);
+      entry->destroy_handler_id = 0;
+    }
+    if (entry->actor) {
+      clutter_actor_destroy(entry->actor);
+      entry->actor = NULL;
+    }
+    g_clear_object(&entry->content);
+    g_free(entry);
+  }
+}
+
+/**
+ * wallpiper_portal_attach_mirror:
+ * @container: (transfer none): a ClutterActor container to add the mirror to
+ * @monitor_x: logical X coordinate of the monitor
+ * @monitor_y: logical Y coordinate of the monitor
+ * @monitor_width: logical width of the monitor
+ * @monitor_height: logical height of the monitor
+ * @expand: whether the actor should expand inside its parent layout manager
+ *
+ * Returns: (transfer none) (nullable): the created mirror actor as a #GObject
+ */
+GObject *wallpiper_portal_attach_mirror(GObject *container, int monitor_x,
+                                        int monitor_y, int monitor_width,
+                                        int monitor_height, gboolean expand) {
+  if (!portal_state || !container || !CLUTTER_IS_ACTOR(container))
+    return NULL;
+
+  ClutterActor *actor = clutter_actor_new();
+  clutter_actor_set_reactive(actor, FALSE);
+  if (expand) {
+    clutter_actor_set_x_expand(actor, TRUE);
+    clutter_actor_set_y_expand(actor, TRUE);
+  } else {
+    clutter_actor_set_position(actor, 0.0f, 0.0f);
+    clutter_actor_set_size(actor, (float)monitor_width, (float)monitor_height);
+  }
+
+  WallpiperWallpaperContent *content = wallpiper_wallpaper_content_new(
+      portal_state->mirror_pipeline_template, (float)monitor_width,
+      (float)monitor_height);
+  clutter_actor_set_content(actor, CLUTTER_CONTENT(content));
+
+  CoglTexture *texture =
+      find_active_texture_for_monitor(portal_state, monitor_x, monitor_y);
+  if (texture) {
+    wallpiper_wallpaper_content_set_texture(content, texture);
+    clutter_actor_show(actor);
+  } else {
+    clutter_actor_hide(actor);
+  }
+
+  clutter_actor_add_child(CLUTTER_ACTOR(container), actor);
+
+  WallpiperMirrorEntry *entry = g_new0(WallpiperMirrorEntry, 1);
+  entry->actor = actor;
+  entry->content = content;
+  entry->monitor_x = monitor_x;
+  entry->monitor_y = monitor_y;
+  entry->state = portal_state;
+  entry->destroy_handler_id = g_signal_connect(
+      actor, "destroy", G_CALLBACK(on_mirror_actor_destroy), entry);
+  portal_state->mirrors = g_list_prepend(portal_state->mirrors, entry);
+
+  return G_OBJECT(actor);
+}
+
+/**
+ * wallpiper_portal_mirror_set_rounded_clip_radius:
+ * @mirror: (transfer none): a mirror actor returned by
+ *   wallpiper_portal_attach_mirror()
+ * @radius: rounded corner clip radius in monitor-local logical pixels
+ */
+void wallpiper_portal_mirror_set_rounded_clip_radius(GObject *mirror,
+                                                     double radius) {
+  if (!mirror || !CLUTTER_IS_ACTOR(mirror))
+    return;
+
+  ClutterContent *content = clutter_actor_get_content(CLUTTER_ACTOR(mirror));
+  if (content && WALLPIPER_IS_WALLPAPER_CONTENT(content)) {
+    wallpiper_wallpaper_content_set_rounded_clip_radius(
+        WALLPIPER_WALLPAPER_CONTENT(content), (float)radius);
+  }
+}
+
+/**
+ * wallpiper_portal_mirror_set_rounded_clip_bounds:
+ * @mirror: (transfer none): a mirror actor returned by
+ *   wallpiper_portal_attach_mirror()
+ * @x: left edge of clip rect in monitor-local logical coordinates
+ * @y: top edge of clip rect in monitor-local logical coordinates
+ * @width: width of clip rect in monitor-local logical coordinates
+ * @height: height of clip rect in monitor-local logical coordinates
+ */
+void wallpiper_portal_mirror_set_rounded_clip_bounds(GObject *mirror, double x,
+                                                     double y, double width,
+                                                     double height) {
+  if (!mirror || !CLUTTER_IS_ACTOR(mirror))
+    return;
+
+  ClutterContent *content = clutter_actor_get_content(CLUTTER_ACTOR(mirror));
+  if (content && WALLPIPER_IS_WALLPAPER_CONTENT(content)) {
+    wallpiper_wallpaper_content_set_rounded_clip_bounds(
+        WALLPIPER_WALLPAPER_CONTENT(content), (float)x, (float)y, (float)width,
+        (float)height);
+  }
+}
 
 static void on_monitors_changed(MetaMonitorManager *manager,
                                 gpointer user_data) {
@@ -105,8 +272,9 @@ gboolean wallpiper_portal_start(GObject *backend_obj, GObject *parent_obj,
     return FALSE;
   }
 
-  // WallpiperMonitorGeometry geometry = wallpiper_monitor_detect_primary(backend);
-  // g_message("wallpiper-gnome: detected monitor geometry %ux%u at (%d,%d), "
+  // WallpiperMonitorGeometry geometry =
+  // wallpiper_monitor_detect_primary(backend); g_message("wallpiper-gnome:
+  // detected monitor geometry %ux%u at (%d,%d), "
   //           "logical %ux%u",
   //           geometry.width, geometry.height, geometry.x, geometry.y,
   //           geometry.logical_width, geometry.logical_height);
@@ -115,6 +283,8 @@ gboolean wallpiper_portal_start(GObject *backend_obj, GObject *parent_obj,
   state->backend = backend;
   state->cogl_context = cogl_context;
   state->egl_display = egl_display;
+  state->mirror_pipeline_template =
+      wallpiper_wallpaper_content_create_pipeline_template(cogl_context);
   // state->geometry = geometry;
   for (int ch = 0; ch < WP_MAX_CAPTURE_CHANNELS; ch++) {
     state->channels[ch].current_slot_idx = -1;
@@ -136,6 +306,11 @@ gboolean wallpiper_portal_start(GObject *backend_obj, GObject *parent_obj,
 
   if (!wallpiper_capture_listener_start(state, error)) {
     wallpiper_actor_stacking_disconnect(state);
+    if (monitor_manager && state->monitors_changed_handler_id) {
+      g_signal_handler_disconnect(monitor_manager,
+                                  state->monitors_changed_handler_id);
+    }
+    g_clear_object(&state->mirror_pipeline_template);
     g_free(state);
     return FALSE;
   }
@@ -143,6 +318,11 @@ gboolean wallpiper_portal_start(GObject *backend_obj, GObject *parent_obj,
   if (!wallpiper_ctl_listener_start(state, error)) {
     wallpiper_capture_listener_stop(state);
     wallpiper_actor_stacking_disconnect(state);
+    if (monitor_manager && state->monitors_changed_handler_id) {
+      g_signal_handler_disconnect(monitor_manager,
+                                  state->monitors_changed_handler_id);
+    }
+    g_clear_object(&state->mirror_pipeline_template);
     g_free(state);
     return FALSE;
   }
@@ -166,9 +346,11 @@ void wallpiper_portal_stop(void) {
                                 portal_state->monitors_changed_handler_id);
   }
 
+  destroy_all_mirrors(portal_state);
   wallpiper_ctl_listener_stop(portal_state);
   wallpiper_capture_listener_stop(portal_state);
   wallpiper_actor_stacking_disconnect(portal_state);
+  g_clear_object(&portal_state->mirror_pipeline_template);
 
   g_free(portal_state);
   portal_state = NULL;

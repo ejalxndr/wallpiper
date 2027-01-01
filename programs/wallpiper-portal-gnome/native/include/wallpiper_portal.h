@@ -35,4 +35,12 @@ gboolean wallpiper_place_test_actor(GObject *backend, GObject *parent,
 gboolean wallpiper_portal_start(GObject *backend, GObject *parent,
                                 GObject *display, GError **error);
 void wallpiper_portal_stop(void);
+GObject *wallpiper_portal_attach_mirror(GObject *container, int monitor_x,
+                                        int monitor_y, int monitor_width,
+                                        int monitor_height, gboolean expand);
+void wallpiper_portal_mirror_set_rounded_clip_radius(GObject *mirror,
+                                                     double radius);
+void wallpiper_portal_mirror_set_rounded_clip_bounds(GObject *mirror, double x,
+                                                     double y, double width,
+                                                     double height);
 G_END_DECLS

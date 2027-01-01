@@ -60,7 +60,8 @@ LIB_SRCS := \
 	src/ctl_listener.c \
 	src/egl_import.c \
 	src/error.c \
-	src/monitor_geometry.c
+	src/monitor_geometry.c \
+	src/wallpaper_content.c
 
 LIB_OBJS := $(addprefix $(OBJ_DIR)/,$(notdir $(LIB_SRCS:.c=.o)))
 

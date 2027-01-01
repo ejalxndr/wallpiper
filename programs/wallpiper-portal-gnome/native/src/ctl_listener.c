@@ -24,6 +24,7 @@
 #include "ctl_listener.h"
 #include "actor_stacking.h"
 #include "capture_listener.h"
+#include "egl_import.h"
 #include "error.h"
 #include "monitor_geometry.h"
 
@@ -164,6 +165,13 @@ static gboolean on_ctl_socket_connectable(gint fd, GIOCondition condition,
         g_strdup_printf("CURSOR_POS %d %d\n", (int)point.x, (int)point.y);
   } else if (g_strcmp0(line, "PING") == 0) {
     response = g_strdup("OK\n");
+  } else if (g_strcmp0(line, "RENDER_NODE") == 0) {
+    unsigned int major = 0, minor = 0;
+    if (wallpiper_egl_get_render_node(state->egl_display, &major, &minor)) {
+      response = g_strdup_printf("RENDER_NODE %u %u\n", major, minor);
+    } else {
+      response = g_strdup("ERR render node unavailable\n");
+    }
   } else if (g_str_has_prefix(line, "CAPTURE ")) {
     gchar **parts = g_strsplit(line + strlen("CAPTURE "), " ", 2);
     gchar *channel_end = NULL;

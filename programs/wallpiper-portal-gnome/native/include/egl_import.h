@@ -30,6 +30,9 @@
 
 G_BEGIN_DECLS
 EGLDisplay wallpiper_egl_get_display(CoglContext *cogl_context);
+gboolean wallpiper_egl_get_render_node(EGLDisplay egl_display,
+                                       unsigned int *major_out,
+                                       unsigned int *minor_out);
 void wallpiper_egl_wait_sync_fd(EGLDisplay egl_display, int sync_fd);
 CoglTexture *wallpiper_egl_import_dmabuf(CoglContext *cogl_context,
                                          EGLDisplay egl_display, int fd,

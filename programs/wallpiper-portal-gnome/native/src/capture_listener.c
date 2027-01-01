@@ -37,7 +37,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static void channel_clear(WallpiperCaptureChannel *ch) {
+static void channel_clear(WallpiperPortalState *state,
+                          WallpiperCaptureChannel *ch) {
+  gboolean was_active = ch->active;
+  gint32 old_x = ch->monitor.x;
+  gint32 old_y = ch->monitor.y;
+
   for (int i = 0; i < WP_CAPTURE_SLOT_COUNT; i++) {
     WallpiperCaptureSlot *slot = &ch->slots[i];
     if (slot->texture) {
@@ -52,26 +57,43 @@ static void channel_clear(WallpiperCaptureChannel *ch) {
   }
   ch->active = FALSE;
   ch->current_slot_idx = -1;
+
+  if (was_active && state) {
+    gboolean still_owned = FALSE;
+    for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
+      if (state->channels[i].active && state->channels[i].monitor.x == old_x &&
+          state->channels[i].monitor.y == old_y) {
+        still_owned = TRUE;
+        break;
+      }
+    }
+    if (!still_owned) {
+      wallpiper_portal_mirrors_update_monitor(state, old_x, old_y, NULL);
+    }
+  }
 }
 
 void wallpiper_capture_listener_detach(WallpiperPortalState *state) {
   for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-    channel_clear(&state->channels[i]);
+    channel_clear(state, &state->channels[i]);
   }
   g_message("wallpiper-gnome: detached, cleared all channels");
+}
+
+static gboolean monitor_is_claimed(WallpiperPortalState *state,
+                                   const WallpiperMonitorGeometry *m) {
+  for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
+    if (state->channels[i].active && state->channels[i].monitor.x == m->x &&
+        state->channels[i].monitor.y == m->y) {
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 static gboolean find_monitor_for_size(WallpiperPortalState *state,
                                       guint32 width, guint32 height,
                                       WallpiperMonitorGeometry *out) {
-  char x11_name[64];
-  if (!wallpiper_x11_output_for_size(width, height, x11_name,
-                                     sizeof(x11_name))) {
-    g_warning("wallpiper-gnome: XRandR has no output currently sized %ux%u",
-              width, height);
-    return FALSE;
-  }
-
   WallpiperMonitorGeometry monitors[WP_MAX_CAPTURE_CHANNELS];
   char names[WP_MAX_CAPTURE_CHANNELS][64];
   guint count = 0;
@@ -79,38 +101,54 @@ static gboolean find_monitor_for_size(WallpiperPortalState *state,
                                      sizeof(names[0]), WP_MAX_CAPTURE_CHANNELS,
                                      &count);
 
+  char x11_name[64];
+  if (wallpiper_x11_output_for_size(width, height, x11_name,
+                                    sizeof(x11_name))) {
+    for (guint j = 0; j < count; j++) {
+      if (g_strcmp0(names[j], x11_name) != 0) {
+        continue;
+      }
+      *out = monitors[j];
+      return TRUE;
+    }
+    g_warning("wallpiper-gnome: XRandR output %s (matched %ux%u) not found "
+              "among Mutter's monitors",
+              x11_name, width, height);
+  }
+
+  /* Native Wayland streams (e.g. PROTON_ENABLE_WAYLAND=1) report Mutter's
+   * physical or logical monitor dimensions rather than XWayland's scaled
+   * XRandR sizes. Prefer an unclaimed matching monitor, then allow takeover. */
+  gint fallback_idx = -1;
   for (guint j = 0; j < count; j++) {
-    if (g_strcmp0(names[j], x11_name) != 0) {
+    gboolean phys_match =
+        monitors[j].width == width && monitors[j].height == height;
+    gboolean log_match = monitors[j].logical_width == width &&
+                         monitors[j].logical_height == height;
+    if (!phys_match && !log_match) {
       continue;
     }
-    for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-      if (state->channels[i].active &&
-          state->channels[i].monitor.x == monitors[j].x &&
-          state->channels[i].monitor.y == monitors[j].y) {
-        g_warning("wallpiper-gnome: XRandR output %s (Mutter monitor at "
-                  "%d,%d) already claimed by another channel",
-                  x11_name, monitors[j].x, monitors[j].y);
-        return FALSE;
-      }
+    if (!monitor_is_claimed(state, &monitors[j])) {
+      *out = monitors[j];
+      return TRUE;
     }
-    *out = monitors[j];
+    if (fallback_idx < 0) {
+      fallback_idx = (gint)j;
+    }
+  }
+  if (fallback_idx >= 0) {
+    *out = monitors[fallback_idx];
     return TRUE;
   }
 
-  g_warning("wallpiper-gnome: XRandR output %s (matched %ux%u) not found "
-            "among Mutter's monitors",
-            x11_name, width, height);
+  g_warning("wallpiper-gnome: no XRandR or Mutter monitor matches size %ux%u",
+            width, height);
   return FALSE;
 }
 
 static gboolean find_monitor_for_position(WallpiperPortalState *state, gint32 x,
                                           gint32 y,
                                           WallpiperMonitorGeometry *out) {
-  char x11_name[64];
-  if (!wallpiper_x11_output_for_position(x, y, x11_name, sizeof(x11_name))) {
-    return FALSE;
-  }
-
   WallpiperMonitorGeometry monitors[WP_MAX_CAPTURE_CHANNELS];
   char names[WP_MAX_CAPTURE_CHANNELS][64];
   guint count = 0;
@@ -118,17 +156,27 @@ static gboolean find_monitor_for_position(WallpiperPortalState *state, gint32 x,
                                      sizeof(names[0]), WP_MAX_CAPTURE_CHANNELS,
                                      &count);
 
-  for (guint j = 0; j < count; j++) {
-    if (g_strcmp0(names[j], x11_name) != 0) {
-      continue;
+  char x11_name[64];
+  if (wallpiper_x11_output_for_position(x, y, x11_name, sizeof(x11_name))) {
+    for (guint j = 0; j < count; j++) {
+      if (g_strcmp0(names[j], x11_name) != 0) {
+        continue;
+      }
+      *out = monitors[j];
+      return TRUE;
     }
-    *out = monitors[j];
-    return TRUE;
+    g_warning("wallpiper-gnome: XRandR output %s (matched position %d,%d) not "
+              "found among Mutter's monitors",
+              x11_name, x, y);
   }
 
-  g_warning("wallpiper-gnome: XRandR output %s (matched position %d,%d) not "
-            "found among Mutter's monitors",
-            x11_name, x, y);
+  for (guint j = 0; j < count; j++) {
+    if (monitors[j].x == x && monitors[j].y == y) {
+      *out = monitors[j];
+      return TRUE;
+    }
+  }
+
   return FALSE;
 }
 
@@ -148,10 +196,10 @@ static void release_stale_bindings(WallpiperPortalState *state,
   if (channel_is_on_monitor(ch, monitor)) {
     return;
   }
-  channel_clear(ch);
+  channel_clear(state, ch);
   for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
     if (channel_is_on_monitor(&state->channels[i], monitor)) {
-      channel_clear(&state->channels[i]);
+      channel_clear(state, &state->channels[i]);
     }
   }
 }
@@ -177,11 +225,16 @@ static ClutterActor *create_channel_actor(WallpiperPortalState *state,
   return actor;
 }
 
-static void display_slot(WallpiperCaptureChannel *ch,
+static void display_slot(WallpiperPortalState *state,
+                         WallpiperCaptureChannel *ch,
                          WallpiperCaptureSlot *slot) {
   ClutterContent *content =
       clutter_texture_content_new_from_texture(slot->texture, NULL);
   clutter_actor_set_content(ch->display_actor, content);
+  g_object_unref(content);
+
+  wallpiper_portal_mirrors_update_monitor(state, ch->monitor.x, ch->monitor.y,
+                                          slot->texture);
 }
 
 static gboolean recv_capture_message(int sock_fd, char *header_buf,
@@ -275,6 +328,9 @@ static void handle_buf_message(WallpiperPortalState *state, char **parts,
   if (!ch->active) {
     if (!matched) {
       matched = find_monitor_for_size(state, width, height, &monitor);
+      if (matched) {
+        release_stale_bindings(state, ch, &monitor);
+      }
     }
     if (!matched) {
       g_warning("wallpiper-gnome: no monitor available for new channel %u "
@@ -294,8 +350,7 @@ static void handle_buf_message(WallpiperPortalState *state, char **parts,
   }
 
   gboolean format_matched = FALSE;
-  guint32 fourcc =
-      wp_drm_fourcc_from_vk_format(format, &format_matched);
+  guint32 fourcc = wp_drm_fourcc_from_vk_format(format, &format_matched);
   g_message("wallpiper-gnome: BUF channel=%u local=%u %ux%u VkFormat=%u -> "
             "DRM fourcc 0x%08x%s stride=%u modifier=0x%llx fd=%d",
             channel_idx, local_idx, width, height, format, fourcc,
@@ -304,8 +359,8 @@ static void handle_buf_message(WallpiperPortalState *state, char **parts,
 
   GError *local_error = NULL;
   CoglTexture *texture = wallpiper_egl_import_dmabuf(
-      state->cogl_context, state->egl_display, dmabuf_fd, width, height,
-      format, stride, 0, modifier, &local_error);
+      state->cogl_context, state->egl_display, dmabuf_fd, width, height, format,
+      stride, 0, modifier, &local_error);
   close(dmabuf_fd);
 
   if (!texture) {
@@ -324,7 +379,7 @@ static void handle_buf_message(WallpiperPortalState *state, char **parts,
   slot->height = height;
   slot->texture = texture;
 
-  display_slot(ch, slot);
+  display_slot(state, ch, slot);
   ch->current_slot_idx = (gint)local_idx;
 
   g_message("wallpiper-gnome: displaying channel=%u local=%u", channel_idx,
@@ -349,7 +404,7 @@ static void handle_frame_message(WallpiperPortalState *state, char **parts,
   if (!ch->active || !ch->slots[local_idx].used)
     return;
 
-  display_slot(ch, &ch->slots[local_idx]);
+  display_slot(state, ch, &ch->slots[local_idx]);
   ch->current_slot_idx = (gint)local_idx;
   g_message("wallpiper-gnome: FRAME -> displaying channel=%u local=%u",
             channel_idx, local_idx);
@@ -431,7 +486,7 @@ void wallpiper_capture_listener_stop(WallpiperPortalState *state) {
   unlink(WALLPIPER_CAPTURE_SOCKET_PATH);
 
   for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-    channel_clear(&state->channels[i]);
+    channel_clear(state, &state->channels[i]);
   }
 }
 
