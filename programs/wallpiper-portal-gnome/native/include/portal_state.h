@@ -24,12 +24,24 @@
 #pragma once
 #include "monitor_geometry.h"
 #include "protocol.h"
+#include "wallpaper_content.h"
 
 #include <EGL/egl.h>
 #include <meta/display.h>
 #include <meta/meta-backend.h>
 
 G_BEGIN_DECLS
+
+typedef struct _WallpiperPortalState WallpiperPortalState;
+
+typedef struct {
+  ClutterActor *actor;
+  WallpiperWallpaperContent *content;
+  gint32 monitor_x;
+  gint32 monitor_y;
+  gulong destroy_handler_id;
+  WallpiperPortalState *state;
+} WallpiperMirrorEntry;
 
 typedef struct {
   gboolean used;
@@ -46,7 +58,7 @@ typedef struct {
   gint current_slot_idx;
 } WallpiperCaptureChannel;
 
-typedef struct _WallpiperPortalState {
+struct _WallpiperPortalState {
   MetaBackend *backend;
   CoglContext *cogl_context;
   EGLDisplay egl_display;
@@ -56,6 +68,9 @@ typedef struct _WallpiperPortalState {
   WallpiperCaptureChannel channels[WP_MAX_CAPTURE_CHANNELS];
   WallpiperMonitorGeometry geometry;
   gboolean debug_enabled;
+
+  CoglPipeline *mirror_pipeline_template;
+  GList *mirrors;
 
   int capture_socket_fd;
   guint capture_source_id;
@@ -67,6 +82,10 @@ typedef struct _WallpiperPortalState {
   gulong restacked_handler_id;
   gulong window_created_handler_id;
   gulong monitors_changed_handler_id;
-} WallpiperPortalState;
+};
+
+void wallpiper_portal_mirrors_update_monitor(WallpiperPortalState *state,
+                                             gint32 monitor_x, gint32 monitor_y,
+                                             CoglTexture *texture);
 
 G_END_DECLS

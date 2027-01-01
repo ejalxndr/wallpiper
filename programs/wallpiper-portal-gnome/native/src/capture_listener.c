@@ -37,7 +37,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static void channel_clear(WallpiperCaptureChannel *ch) {
+static void channel_clear(WallpiperPortalState *state,
+                          WallpiperCaptureChannel *ch) {
+  gboolean was_active = ch->active;
+  gint32 old_x = ch->monitor.x;
+  gint32 old_y = ch->monitor.y;
+
   for (int i = 0; i < WP_CAPTURE_SLOT_COUNT; i++) {
     WallpiperCaptureSlot *slot = &ch->slots[i];
     if (slot->texture) {
@@ -52,11 +57,25 @@ static void channel_clear(WallpiperCaptureChannel *ch) {
   }
   ch->active = FALSE;
   ch->current_slot_idx = -1;
+
+  if (was_active && state) {
+    gboolean still_owned = FALSE;
+    for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
+      if (state->channels[i].active && state->channels[i].monitor.x == old_x &&
+          state->channels[i].monitor.y == old_y) {
+        still_owned = TRUE;
+        break;
+      }
+    }
+    if (!still_owned) {
+      wallpiper_portal_mirrors_update_monitor(state, old_x, old_y, NULL);
+    }
+  }
 }
 
 void wallpiper_capture_listener_detach(WallpiperPortalState *state) {
   for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-    channel_clear(&state->channels[i]);
+    channel_clear(state, &state->channels[i]);
   }
   g_message("wallpiper-gnome: detached, cleared all channels");
 }
@@ -177,10 +196,10 @@ static void release_stale_bindings(WallpiperPortalState *state,
   if (channel_is_on_monitor(ch, monitor)) {
     return;
   }
-  channel_clear(ch);
+  channel_clear(state, ch);
   for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
     if (channel_is_on_monitor(&state->channels[i], monitor)) {
-      channel_clear(&state->channels[i]);
+      channel_clear(state, &state->channels[i]);
     }
   }
 }
@@ -206,11 +225,16 @@ static ClutterActor *create_channel_actor(WallpiperPortalState *state,
   return actor;
 }
 
-static void display_slot(WallpiperCaptureChannel *ch,
+static void display_slot(WallpiperPortalState *state,
+                         WallpiperCaptureChannel *ch,
                          WallpiperCaptureSlot *slot) {
   ClutterContent *content =
       clutter_texture_content_new_from_texture(slot->texture, NULL);
   clutter_actor_set_content(ch->display_actor, content);
+  g_object_unref(content);
+
+  wallpiper_portal_mirrors_update_monitor(state, ch->monitor.x, ch->monitor.y,
+                                          slot->texture);
 }
 
 static gboolean recv_capture_message(int sock_fd, char *header_buf,
@@ -355,7 +379,7 @@ static void handle_buf_message(WallpiperPortalState *state, char **parts,
   slot->height = height;
   slot->texture = texture;
 
-  display_slot(ch, slot);
+  display_slot(state, ch, slot);
   ch->current_slot_idx = (gint)local_idx;
 
   g_message("wallpiper-gnome: displaying channel=%u local=%u", channel_idx,
@@ -380,7 +404,7 @@ static void handle_frame_message(WallpiperPortalState *state, char **parts,
   if (!ch->active || !ch->slots[local_idx].used)
     return;
 
-  display_slot(ch, &ch->slots[local_idx]);
+  display_slot(state, ch, &ch->slots[local_idx]);
   ch->current_slot_idx = (gint)local_idx;
   g_message("wallpiper-gnome: FRAME -> displaying channel=%u local=%u",
             channel_idx, local_idx);
@@ -462,7 +486,7 @@ void wallpiper_capture_listener_stop(WallpiperPortalState *state) {
   unlink(WALLPIPER_CAPTURE_SOCKET_PATH);
 
   for (int i = 0; i < WP_MAX_CAPTURE_CHANNELS; i++) {
-    channel_clear(&state->channels[i]);
+    channel_clear(state, &state->channels[i]);
   }
 }
 
