@@ -129,6 +129,14 @@ bool wp_cursor_pos_path(char *out, size_t out_len) {
   return fmt_ok(out, out_len, "%s/wallpiper-cursor", temp_dir);
 }
 
+bool wp_window_state_path(char *out, size_t out_len) {
+  char temp_dir[512];
+  if (!wp_temp_dir(temp_dir, sizeof(temp_dir))) {
+    return false;
+  }
+  return fmt_ok(out, out_len, "%s/wallpiper-window-state", temp_dir);
+}
+
 bool wp_wine_fonts_dir(char *out, size_t out_len) {
   char compatdata[768];
   char err[256];

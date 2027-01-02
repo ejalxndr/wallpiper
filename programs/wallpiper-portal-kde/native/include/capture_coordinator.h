@@ -56,6 +56,7 @@ public:
   void registerItem(WallpaperCaptureItem *item);
   void unregisterItem(WallpaperCaptureItem *item);
   void setNativeVideoSupported(bool supported);
+  void updateWindowState();
   void reevaluateActiveItem();
   bool captureChannel(uint32_t channel, const QString &path, QString &err);
 
@@ -154,6 +155,8 @@ private:
   QTimer *m_pendingRetryTimer = nullptr;
   mutable std::mutex m_cursorMutex;
   WallpiperProtocol::CtlResponseCursorPos m_cursorPos;
+  mutable std::mutex m_windowStateMutex;
+  WallpiperProtocol::CtlResponseWindowState m_windowState;
   std::atomic<uint32_t> m_mouseButtons{0};
   std::atomic<uint32_t> m_leftPressSeq{0};
   std::atomic<uint32_t> m_leftReleaseSeq{0};

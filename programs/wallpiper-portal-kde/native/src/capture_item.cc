@@ -234,8 +234,9 @@ void WallpaperCaptureItem::componentComplete() {
             s_vulkanInstance.setExtensions(extensions);
             if (!s_vulkanInstance.create()) {
               qWarning() << "[vulkan] failed to create QVulkanInstance with"
-                        << extensions << "- falling back to Qt Quick's "
-                        "default instance";
+                         << extensions
+                         << "- falling back to Qt Quick's "
+                            "default instance";
             }
           }
           if (s_vulkanInstance.isValid()) {
@@ -356,6 +357,17 @@ void WallpaperCaptureItem::setNativeVideo(const QUrl &url) {
 
 void WallpaperCaptureItem::setNativeVideoSupported(bool supported) {
   CaptureCoordinator::instance()->setNativeVideoSupported(supported);
+}
+
+void WallpaperCaptureItem::setWindowState(bool focused, bool maximized,
+                                          bool fullscreen) {
+  uint32_t flags =
+      (focused ? 1u : 0u) | (maximized ? 2u : 0u) | (fullscreen ? 4u : 0u);
+  if (m_windowStateFlags == flags) {
+    return;
+  }
+  m_windowStateFlags = flags;
+  CaptureCoordinator::instance()->updateWindowState();
 }
 
 void WallpaperCaptureItem::setNativeVideoSettings(
@@ -597,7 +609,7 @@ QSGNode *WallpaperCaptureItem::updatePaintNode(QSGNode *oldNode,
         tex.sgTexture.reset(m_vkImporter.wrapTexture2D(
             win, *tex.vkImport,
             QSize(static_cast<int>(pending.width),
-                 static_cast<int>(pending.height))));
+                  static_cast<int>(pending.height))));
         imported = true;
       } else {
         qWarning() << "[capture] Vulkan dmabuf import failed for slot"
@@ -610,9 +622,9 @@ QSGNode *WallpaperCaptureItem::updatePaintNode(QSGNode *oldNode,
           static_cast<int>(pending.width), static_cast<int>(pending.height),
           pending.stride, pending.modifier, fourcc, pending.fd);
       if (!eglImported) {
-        qWarning() << "[capture] dmabuf import failed for slot"
-                   << pending.slot << "(VkFormat" << pending.format
-                   << "-> fourcc" << Qt::hex << fourcc << Qt::dec << ")";
+        qWarning() << "[capture] dmabuf import failed for slot" << pending.slot
+                   << "(VkFormat" << pending.format << "-> fourcc" << Qt::hex
+                   << fourcc << Qt::dec << ")";
         if (retainedFd >= 0) {
           ::close(retainedFd);
         }
@@ -628,10 +640,8 @@ QSGNode *WallpaperCaptureItem::updatePaintNode(QSGNode *oldNode,
                            static_cast<int>(pending.width),
                            static_cast<int>(pending.height), 0, GL_RGBA,
                            GL_UNSIGNED_BYTE, nullptr);
-          gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                              GL_LINEAR);
-          gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                              GL_LINEAR);
+          gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+          gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
           gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
                               GL_CLAMP_TO_EDGE);
           gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
@@ -644,15 +654,15 @@ QSGNode *WallpaperCaptureItem::updatePaintNode(QSGNode *oldNode,
                                      GL_TEXTURE_2D, tex.blitTexture, 0);
           gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-          blitExternalOesToTexture2D(
-              gl, m_blitProgram, tex.eglImport->texture, tex.blitFbo,
-              static_cast<int>(pending.width),
-              static_cast<int>(pending.height));
+          blitExternalOesToTexture2D(gl, m_blitProgram, tex.eglImport->texture,
+                                     tex.blitFbo,
+                                     static_cast<int>(pending.width),
+                                     static_cast<int>(pending.height));
 
           tex.sgTexture.reset(m_importer.wrapTexture2D(
               win, tex.blitTexture,
               QSize(static_cast<int>(pending.width),
-                   static_cast<int>(pending.height))));
+                    static_cast<int>(pending.height))));
         }
         imported = true;
       }

@@ -45,6 +45,7 @@ SRCS := \
 	dwm_exports.c \
 	waitobj.c \
 	spawn.c \
+	window_state.c \
 	window_visibility.c \
 	ui_shadow.c \
 	taskbar_theme.c \

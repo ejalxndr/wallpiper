@@ -43,6 +43,8 @@ public:
       std::function<std::optional<WallpiperProtocol::CtlResponseCursorPos>()>;
   using CursorButtonsProvider = std::function<
       std::optional<WallpiperProtocol::CtlResponseCursorButtons>()>;
+  using WindowStateProvider =
+      std::function<std::optional<WallpiperProtocol::CtlResponseWindowState>()>;
   using GeometryProvider =
       std::function<std::optional<WallpiperProtocol::MonitorGeometry>()>;
   using DetachHandler = std::function<void()>;
@@ -66,6 +68,7 @@ public:
 
   void setCursorPosProvider(CursorPosProvider provider);
   void setCursorButtonsProvider(CursorButtonsProvider provider);
+  void setWindowStateProvider(WindowStateProvider provider);
   void setGeometryProvider(GeometryProvider provider);
   void setDetachHandler(DetachHandler handler);
   void setDebugHandler(DebugHandler handler);
@@ -85,6 +88,7 @@ private:
 
   CursorPosProvider m_cursorPosProvider;
   CursorButtonsProvider m_cursorButtonsProvider;
+  WindowStateProvider m_windowStateProvider;
   GeometryProvider m_geometryProvider;
   DetachHandler m_detachHandler;
   DebugHandler m_debugHandler;

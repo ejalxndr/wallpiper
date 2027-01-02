@@ -34,6 +34,7 @@ typedef struct {
   guint32 logical_width;
   guint32 logical_height;
   gdouble scale;
+  gboolean is_primary;
 } WallpiperMonitorGeometry;
 
 WallpiperMonitorGeometry wallpiper_monitor_detect_primary(MetaBackend *backend);

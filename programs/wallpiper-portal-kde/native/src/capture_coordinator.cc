@@ -164,6 +164,11 @@ CaptureCoordinator::CaptureCoordinator(QObject *parent)
             m_mouseButtons.load(), m_leftPressSeq.load(),
             m_leftReleaseSeq.load()};
       });
+  m_ctlListener->setWindowStateProvider(
+      [this]() -> std::optional<WallpiperProtocol::CtlResponseWindowState> {
+        std::lock_guard<std::mutex> lock(m_windowStateMutex);
+        return m_windowState;
+      });
   m_ctlListener->setGeometryProvider(
       [this]() -> std::optional<WallpiperProtocol::MonitorGeometry> {
         std::optional<WallpiperProtocol::MonitorGeometry> result;
@@ -440,6 +445,35 @@ bool CaptureCoordinator::eventFilter(QObject *watched, QEvent *event) {
   return QObject::eventFilter(watched, event);
 }
 
+void CaptureCoordinator::updateWindowState() {
+  WallpiperProtocol::CtlResponseWindowState state;
+  QScreen *primary = QGuiApplication::primaryScreen();
+  std::unordered_set<QScreen *> seenScreens;
+
+  for (auto *item : m_items) {
+    QQuickWindow *win = item ? item->window() : nullptr;
+    QScreen *screen = win ? win->screen() : nullptr;
+    if (!screen || !seenScreens.insert(screen).second) {
+      continue;
+    }
+    auto geom = item->currentGeometry();
+    if (!geom) {
+      continue;
+    }
+    WallpiperProtocol::WindowStateMonitor mon;
+    mon.x = geom->x;
+    mon.y = geom->y;
+    mon.physWidth = static_cast<int32_t>(geom->width);
+    mon.physHeight = static_cast<int32_t>(geom->height);
+    mon.isPrimary = (screen == primary);
+    mon.flags = item->windowStateFlags();
+    state.monitors.push_back(mon);
+  }
+
+  std::lock_guard<std::mutex> lock(m_windowStateMutex);
+  m_windowState = std::move(state);
+}
+
 void CaptureCoordinator::reevaluateActiveItem() {
   WallpaperCaptureItem *candidate = nullptr;
   QScreen *primary = QGuiApplication::primaryScreen();
@@ -453,6 +487,7 @@ void CaptureCoordinator::reevaluateActiveItem() {
     candidate = m_items.front();
   }
   applyNativeVideos();
+  updateWindowState();
   if (candidate == m_primaryItem) {
     return;
   }

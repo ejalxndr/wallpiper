@@ -22,6 +22,7 @@
  */
 
 #include "dwm_exports.h"
+#include "window_state.h"
 
 typedef BOOL(WINAPI *DwmIsCompositionEnabled_t)(BOOL *);
 typedef HRESULT(WINAPI *DwmGetWindowAttribute_t)(HWND, DWORD, PVOID, DWORD);
@@ -68,6 +69,16 @@ WP_DLLEXPORT BOOL WINAPI DwmIsCompositionEnabled(BOOL *pfEnabled) {
 
 WP_DLLEXPORT HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD attr,
                                                   PVOID pv, DWORD cb) {
+  if (window_state_is_proxy_hwnd(hwnd)) {
+    if (attr == DWMWA_CLOAKED && pv && cb == sizeof(DWORD)) {
+      *(DWORD *)pv = 0;
+      return S_OK;
+    }
+    if (attr == DWMWA_EXTENDED_FRAME_BOUNDS && pv && cb == sizeof(RECT) &&
+        window_state_get_proxy_rect(hwnd, (LPRECT)pv)) {
+      return S_OK;
+    }
+  }
   if (real_DwmGetWindowAttribute) {
     return real_DwmGetWindowAttribute(hwnd, attr, pv, cb);
   }

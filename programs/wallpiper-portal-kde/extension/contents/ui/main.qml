@@ -34,6 +34,14 @@ WallpaperItem {
     }
 
     Loader {
+        id: windowStateLoader
+        Component.onCompleted: setSource("WindowStateWatcher.qml", {
+            captureItem: captureItem,
+            wallpaper: root
+        })
+    }
+
+    Loader {
         id: nativeVideoLoader
         anchors.fill: parent
         onStatusChanged: {

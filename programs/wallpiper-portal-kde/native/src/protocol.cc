@@ -285,6 +285,8 @@ std::optional<CtlRequest> parseCtlRequest(const std::string &line) {
     return CtlRequest::CursorPos;
   if (trimmed == "CURSOR_BUTTONS")
     return CtlRequest::CursorButtons;
+  if (trimmed == "WINDOW_STATE")
+    return CtlRequest::WindowState;
   if (trimmed == "PING")
     return CtlRequest::Ping;
   if (trimmed == "RENDER_NODE")
@@ -485,6 +487,8 @@ std::string encodeCtlRequest(CtlRequest request) {
     return "CURSOR_POS\n";
   case CtlRequest::CursorButtons:
     return "CURSOR_BUTTONS\n";
+  case CtlRequest::WindowState:
+    return "WINDOW_STATE\n";
   case CtlRequest::Ping:
     return "PING\n";
   case CtlRequest::RenderNode:
@@ -528,6 +532,17 @@ std::string encodeCtlResponse(const CtlResponse &response) {
     return "CURSOR_BUTTONS " + std::to_string(btns->buttons) + " " +
            std::to_string(btns->leftPressSeq) + " " +
            std::to_string(btns->leftReleaseSeq) + "\n";
+  }
+  if (const auto *ws = std::get_if<CtlResponseWindowState>(&response)) {
+    std::string out = "WINDOW_STATE " + std::to_string(ws->monitors.size());
+    for (const auto &mon : ws->monitors) {
+      out += " " + std::to_string(mon.x) + "," + std::to_string(mon.y) + "," +
+             std::to_string(mon.physWidth) + "," +
+             std::to_string(mon.physHeight) + "," +
+             (mon.isPrimary ? "1" : "0") + "," + std::to_string(mon.flags);
+    }
+    out += "\n";
+    return out;
   }
   if (const auto *node = std::get_if<CtlResponseRenderNode>(&response)) {
     return "RENDER_NODE " + std::to_string(node->major) + " " +
