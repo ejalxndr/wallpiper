@@ -70,12 +70,16 @@ class WallpaperCaptureItem : public QQuickItem {
   /* Wallpaper Engine's settings for it: volume (0-1) and what to do while
    * a window is fullscreen, maximized or focused ("run", "pause", "stop" or
    * "mute") */
-  Q_PROPERTY(double nativeVolume READ nativeVolume NOTIFY nativeVideoSettingsChanged)
-  Q_PROPERTY(QString fullscreenRule READ fullscreenRule NOTIFY nativeVideoSettingsChanged)
-  Q_PROPERTY(QString maximizedRule READ maximizedRule NOTIFY nativeVideoSettingsChanged)
+  Q_PROPERTY(
+      double nativeVolume READ nativeVolume NOTIFY nativeVideoSettingsChanged)
+  Q_PROPERTY(QString fullscreenRule READ fullscreenRule NOTIFY
+                 nativeVideoSettingsChanged)
+  Q_PROPERTY(QString maximizedRule READ maximizedRule NOTIFY
+                 nativeVideoSettingsChanged)
   Q_PROPERTY(QString focusRule READ focusRule NOTIFY nativeVideoSettingsChanged)
   /* the native video's audio plays from one screen only */
-  Q_PROPERTY(bool nativeAudioOwner READ nativeAudioOwner NOTIFY nativeAudioOwnerChanged)
+  Q_PROPERTY(bool nativeAudioOwner READ nativeAudioOwner NOTIFY
+                 nativeAudioOwnerChanged)
   Q_PROPERTY(int displayFps READ displayFps NOTIFY statsChanged)
   Q_PROPERTY(int captureFps READ captureFps NOTIFY statsChanged)
   Q_PROPERTY(double lastFrameMs READ lastFrameMs NOTIFY statsChanged)
@@ -98,8 +102,12 @@ public:
   void setNativeVideoSettings(const WallpiperProtocol::VideoSettings &settings);
   void setNativeAudioOwner(bool owner);
   Q_INVOKABLE void setNativeVideoSupported(bool supported);
+  Q_INVOKABLE void setWindowState(bool focused, bool maximized,
+                                  bool fullscreen);
 
   std::shared_ptr<CaptureCompletion> beginCapture(const QString &path);
+
+  uint32_t windowStateFlags() const { return m_windowStateFlags; }
 
   bool debugEnabled() const { return m_debugEnabled; }
   QUrl nativeVideo() const { return m_nativeVideo; }
@@ -211,6 +219,7 @@ private:
   QUrl m_nativeVideo;
   WallpiperProtocol::VideoSettings m_videoSettings;
   bool m_nativeAudioOwner = false;
+  uint32_t m_windowStateFlags = 0;
   int m_displayFps = 0;
   int m_captureFps = 0;
   double m_lastFrameMs = 0.0;

@@ -30,7 +30,10 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib-unix.h>
 #include <graphene.h>
+#include <meta/display.h>
 #include <meta/meta-cursor-tracker.h>
+#include <meta/meta-workspace-manager.h>
+#include <meta/window.h>
 
 #include <errno.h>
 #include <pthread.h>
@@ -38,6 +41,123 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#define WP_WINDOW_STATE_FOCUSED 1u
+#define WP_WINDOW_STATE_MAXIMIZED 2u
+#define WP_WINDOW_STATE_FULLSCREEN 4u
+
+static gboolean contains_ascii_ci(const char *haystack, const char *needle) {
+  if (!haystack || !needle || !needle[0])
+    return FALSE;
+  size_t nlen = strlen(needle);
+  for (const char *p = haystack; *p; p++) {
+    if (g_ascii_strncasecmp(p, needle, nlen) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean is_wallpaper_engine_window(MetaWindow *w) {
+  static const char *const k_ignored[] = {
+      "wallpaperui",  "wallpaper64",      "wallpaper32",
+      "webwallpaper", "steam_app_431960",
+  };
+  const char *wm_class = meta_window_get_wm_class(w);
+  const char *wm_instance = meta_window_get_wm_class_instance(w);
+  for (size_t i = 0; i < G_N_ELEMENTS(k_ignored); i++) {
+    if (contains_ascii_ci(wm_class, k_ignored[i]) ||
+        contains_ascii_ci(wm_instance, k_ignored[i])) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static gchar *build_window_state_response(WallpiperPortalState *state) {
+  WallpiperMonitorGeometry monitors[WP_MAX_CAPTURE_CHANNELS];
+  guint monitor_count = 0;
+  wallpiper_monitor_detect_all(state->backend, monitors,
+                               WP_MAX_CAPTURE_CHANNELS, &monitor_count);
+
+  guint32 flags[WP_MAX_CAPTURE_CHANNELS] = {0};
+
+  if (state->meta_display && monitor_count > 0) {
+    MetaWindow *focus_win = meta_display_get_focus_window(state->meta_display);
+    MetaWorkspaceManager *ws_mgr =
+        meta_display_get_workspace_manager(state->meta_display);
+    MetaWorkspace *active_ws =
+        ws_mgr ? meta_workspace_manager_get_active_workspace(ws_mgr) : NULL;
+
+    GList *windows = meta_display_list_all_windows(state->meta_display);
+    for (GList *l = windows; l != NULL; l = l->next) {
+      MetaWindow *w = l->data;
+      if (!w)
+        continue;
+      if (!meta_window_showing_on_its_workspace(w))
+        continue;
+      if (active_ws && !meta_window_located_on_workspace(w, active_ws))
+        continue;
+      if (meta_window_is_override_redirect(w) || meta_window_is_skip_taskbar(w))
+        continue;
+
+      MetaWindowType wtype = meta_window_get_window_type(w);
+      if (wtype != META_WINDOW_NORMAL && wtype != META_WINDOW_DIALOG &&
+          wtype != META_WINDOW_MODAL_DIALOG && wtype != META_WINDOW_UTILITY)
+        continue;
+
+      if (is_wallpaper_engine_window(w))
+        continue;
+
+      int mon_idx = meta_window_get_monitor(w);
+      if (mon_idx < 0)
+        continue;
+
+      MtkRectangle mon_rect = {0};
+      meta_display_get_monitor_geometry(state->meta_display, mon_idx,
+                                        &mon_rect);
+      int slot = -1;
+      for (guint i = 0; i < monitor_count; i++) {
+        if (monitors[i].x == mon_rect.x && monitors[i].y == mon_rect.y) {
+          slot = (int)i;
+          break;
+        }
+      }
+      if (slot < 0)
+        continue;
+
+      if (w == focus_win)
+        flags[slot] |= WP_WINDOW_STATE_FOCUSED;
+
+      gboolean is_maximized = meta_window_is_maximized(w);
+      if (is_maximized)
+        flags[slot] |= WP_WINDOW_STATE_MAXIMIZED;
+
+      gboolean is_fullscreen = meta_window_is_fullscreen(w);
+      if (!is_fullscreen && !is_maximized) {
+        MtkRectangle frame_rect = {0};
+        meta_window_get_frame_rect(w, &frame_rect);
+        if (mon_rect.width > 0 && mon_rect.height > 0 &&
+            frame_rect.width >= mon_rect.width &&
+            frame_rect.height >= mon_rect.height) {
+          is_fullscreen = TRUE;
+        }
+      }
+      if (is_fullscreen)
+        flags[slot] |= WP_WINDOW_STATE_FULLSCREEN;
+    }
+    g_list_free(windows);
+  }
+
+  GString *out = g_string_new(NULL);
+  g_string_append_printf(out, "WINDOW_STATE %u", monitor_count);
+  for (guint i = 0; i < monitor_count; i++) {
+    g_string_append_printf(out, " %d,%d,%u,%u,%u,%u", monitors[i].x,
+                           monitors[i].y, monitors[i].width, monitors[i].height,
+                           monitors[i].is_primary ? 1u : 0u, flags[i]);
+  }
+  g_string_append_c(out, '\n');
+  return g_string_free(out, FALSE);
+}
 
 typedef struct {
   guint8 *pixels;
@@ -110,7 +230,10 @@ static gboolean on_ctl_socket_connectable(gint fd, GIOCondition condition,
   }
 
   const gchar *line = g_strstrip(buf);
-  g_message("wallpiper-gnome: ctl request: %s", line);
+  if (state->debug_enabled || (g_strcmp0(line, "CURSOR_POS") != 0 &&
+                               g_strcmp0(line, "WINDOW_STATE") != 0)) {
+    g_message("wallpiper-gnome: ctl request: %s", line);
+  }
   gchar *response;
 
   if (g_strcmp0(line, "GEOMETRY") == 0) {
@@ -162,6 +285,8 @@ static gboolean on_ctl_socket_connectable(gint fd, GIOCondition condition,
       meta_cursor_tracker_get_pointer(tracker, &point, NULL);
     response =
         g_strdup_printf("CURSOR_POS %d %d\n", (int)point.x, (int)point.y);
+  } else if (g_strcmp0(line, "WINDOW_STATE") == 0) {
+    response = build_window_state_response(state);
   } else if (g_strcmp0(line, "PING") == 0) {
     response = g_strdup("OK\n");
   } else if (g_str_has_prefix(line, "CAPTURE ")) {

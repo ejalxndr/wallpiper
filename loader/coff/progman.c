@@ -34,6 +34,7 @@
 #include "video_audio.h"
 #include "waitobj.h"
 #include "wallpaper_tracker.h"
+#include "window_state.h"
 #include "window_visibility.h"
 
 HWND g_fake_empty_workerw;
@@ -187,6 +188,7 @@ void install_progman_hook(void) {
   install_wait_hooks();
   install_spawn_hooks();
   install_cursor_hooks();
+  install_window_state_hooks();
   install_window_visibility_hooks();
   install_ui_shadow_suppressor();
   install_wallpaper_tracker();

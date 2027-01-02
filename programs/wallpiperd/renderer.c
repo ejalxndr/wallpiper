@@ -381,6 +381,10 @@ void wp_renderer_spawn(void) {
   if (wp_wallpaper_report_path(report_path, sizeof(report_path))) {
     unlink(report_path);
   }
+  char window_state_stale[1024];
+  if (wp_window_state_path(window_state_stale, sizeof(window_state_stale))) {
+    unlink(window_state_stale);
+  }
 
   int logfd =
       open("/tmp/wallpiperd-renderer.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -495,6 +499,11 @@ void wp_renderer_spawn(void) {
     char cursor_path[1024];
     if (wp_cursor_pos_path(cursor_path, sizeof(cursor_path))) {
       setenv("WALLPIPER_CURSOR_POS_FILE", cursor_path, 1);
+    }
+
+    char window_state_path[1024];
+    if (wp_window_state_path(window_state_path, sizeof(window_state_path))) {
+      setenv("WALLPIPER_WINDOW_STATE_FILE", window_state_path, 1);
     }
 
     char win_path[1024];

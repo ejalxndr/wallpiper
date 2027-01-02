@@ -103,6 +103,7 @@ enum class CtlRequest {
   DebugOff,
   CursorPos,
   CursorButtons,
+  WindowState,
   Ping,
   Capture,
   RenderNode,
@@ -191,6 +192,17 @@ struct CtlResponseCursorButtons {
   uint32_t leftPressSeq = 0;
   uint32_t leftReleaseSeq = 0;
 };
+struct WindowStateMonitor {
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t physWidth = 0;
+  int32_t physHeight = 0;
+  bool isPrimary = false;
+  uint32_t flags = 0;
+};
+struct CtlResponseWindowState {
+  std::vector<WindowStateMonitor> monitors;
+};
 struct CtlResponseRenderNode {
   uint32_t major = 0;
   uint32_t minor = 0;
@@ -199,6 +211,6 @@ struct CtlResponseRenderNode {
 using CtlResponse =
     std::variant<CtlResponseOk, CtlResponseErr, CtlResponseGeometry,
                  CtlResponseCursorPos, CtlResponseCursorButtons,
-                 CtlResponseRenderNode>;
+                 CtlResponseWindowState, CtlResponseRenderNode>;
 std::string encodeCtlResponse(const CtlResponse &response);
 } // namespace WallpiperProtocol

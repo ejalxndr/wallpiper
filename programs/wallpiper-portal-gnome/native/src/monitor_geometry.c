@@ -30,7 +30,8 @@
 #include <X11/extensions/Xrandr.h>
 
 static WallpiperMonitorGeometry
-geometry_from_logical_monitor(MetaLogicalMonitor *logical_monitor) {
+geometry_from_logical_monitor(MetaLogicalMonitor *logical_monitor,
+                              gboolean is_primary) {
   MtkRectangle layout = meta_logical_monitor_get_layout(logical_monitor);
   gdouble scale = (gdouble)meta_logical_monitor_get_scale(logical_monitor);
   if (scale <= 0.0) {
@@ -45,6 +46,7 @@ geometry_from_logical_monitor(MetaLogicalMonitor *logical_monitor) {
       .logical_width = (guint32)layout.width,
       .logical_height = (guint32)layout.height,
       .scale = scale,
+      .is_primary = is_primary,
   };
 
   GList *monitors = meta_logical_monitor_get_monitors(logical_monitor);
@@ -66,7 +68,7 @@ geometry_from_logical_monitor(MetaLogicalMonitor *logical_monitor) {
 
 WallpiperMonitorGeometry
 wallpiper_monitor_detect_primary(MetaBackend *backend) {
-  WallpiperMonitorGeometry fallback = {0, 0, 1920, 1080, 1920, 1080, 1.0};
+  WallpiperMonitorGeometry fallback = {0, 0, 1920, 1080, 1920, 1080, 1.0, TRUE};
 
   MetaMonitorManager *manager = meta_backend_get_monitor_manager(backend);
   if (!manager)
@@ -82,7 +84,7 @@ wallpiper_monitor_detect_primary(MetaBackend *backend) {
     logical_monitor = logical_monitors->data;
   }
 
-  return geometry_from_logical_monitor(logical_monitor);
+  return geometry_from_logical_monitor(logical_monitor, TRUE);
 }
 
 void wallpiper_monitor_detect_all(MetaBackend *backend,
@@ -94,9 +96,13 @@ void wallpiper_monitor_detect_all(MetaBackend *backend,
   if (!manager)
     return;
 
+  MetaLogicalMonitor *primary =
+      meta_monitor_manager_get_primary_logical_monitor(manager);
   GList *logical_monitors = meta_monitor_manager_get_logical_monitors(manager);
   for (GList *l = logical_monitors; l && *out_count < max; l = l->next) {
-    out[(*out_count)++] = geometry_from_logical_monitor(l->data);
+    MetaLogicalMonitor *logical_monitor = l->data;
+    out[(*out_count)++] = geometry_from_logical_monitor(
+        logical_monitor, logical_monitor == primary);
   }
 }
 
@@ -111,10 +117,13 @@ void wallpiper_monitor_detect_all_named(MetaBackend *backend,
   if (!manager)
     return;
 
+  MetaLogicalMonitor *primary =
+      meta_monitor_manager_get_primary_logical_monitor(manager);
   GList *logical_monitors = meta_monitor_manager_get_logical_monitors(manager);
   for (GList *l = logical_monitors; l && *out_count < max; l = l->next) {
     MetaLogicalMonitor *logical_monitor = l->data;
-    out[*out_count] = geometry_from_logical_monitor(logical_monitor);
+    out[*out_count] = geometry_from_logical_monitor(logical_monitor,
+                                                    logical_monitor == primary);
 
     char *name_slot = connector_names_out + (*out_count) * connector_name_len;
     name_slot[0] = '\0';

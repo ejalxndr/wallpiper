@@ -34,11 +34,29 @@
 #include <unistd.h>
 
 #define CURSOR_POLL_INTERVAL_US 8000
+#define WINDOW_STATE_POLL_DIVIDER 25 /* ~200 ms */
 
 #define TARGET_PROCESS_WAIT_ATTEMPTS 50
 #define TARGET_PROCESS_WAIT_INTERVAL_US 100000
 
 #define WP_CURSOR_IPC_MAGIC 0x57504332u
+#define WP_WINDOW_STATE_IPC_MAGIC 0x57505753u
+#define WP_WINDOW_STATE_MAX_MONITORS 16
+
+typedef struct {
+  int32_t x;
+  int32_t y;
+  int32_t phys_w;
+  int32_t phys_h;
+  uint32_t is_primary;
+  uint32_t flags;
+} wp_window_state_monitor_ipc_t;
+
+typedef struct {
+  uint32_t magic;
+  uint32_t count;
+  wp_window_state_monitor_ipc_t monitors[WP_WINDOW_STATE_MAX_MONITORS];
+} wp_window_state_ipc_t;
 
 typedef struct {
   uint32_t magic;
@@ -159,8 +177,62 @@ static bool query_cursor_buttons(uint32_t *buttons, uint32_t *press_seq,
   return false;
 }
 
-static int open_output_file(void) {
-  const char *path = getenv("WALLPIPER_CURSOR_POS_FILE");
+static bool query_window_state(wp_window_state_ipc_t *out, bool *supported) {
+  char buf[1024];
+  if (!ctl_query("WINDOW_STATE\n", buf, sizeof(buf))) {
+    return false;
+  }
+  if (strncmp(buf, "ERR unrecognized", 16) == 0) {
+    *supported = false;
+    return false;
+  }
+  if (strncmp(buf, "WINDOW_STATE ", 13) != 0) {
+    return false;
+  }
+
+  memset(out, 0, sizeof(*out));
+  const char *p = buf + 13;
+  char *end = NULL;
+  unsigned long declared = strtoul(p, &end, 10);
+  if (end == p) {
+    return false;
+  }
+  p = end;
+
+  uint32_t count = 0;
+  while (*p && count < declared && count < WP_WINDOW_STATE_MAX_MONITORS) {
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (*p == '\0' || *p == '\n' || *p == '\r') {
+      break;
+    }
+
+    int x = 0, y = 0, pw = 0, ph = 0;
+    unsigned primary = 0, flags = 0;
+    int consumed = 0;
+    if (sscanf(p, "%d,%d,%d,%d,%u,%u%n", &x, &y, &pw, &ph, &primary, &flags,
+               &consumed) != 6 ||
+        consumed <= 0) {
+      break;
+    }
+    out->monitors[count].x = x;
+    out->monitors[count].y = y;
+    out->monitors[count].phys_w = pw;
+    out->monitors[count].phys_h = ph;
+    out->monitors[count].is_primary = primary ? 1u : 0u;
+    out->monitors[count].flags = flags;
+    count++;
+    p += consumed;
+  }
+
+  out->magic = WP_WINDOW_STATE_IPC_MAGIC;
+  out->count = count;
+  return true;
+}
+
+static int open_env_output_file(const char *env_name) {
+  const char *path = getenv(env_name);
   if (!path || path[0] == '\0') {
     return -1;
   }
@@ -220,31 +292,56 @@ static void *cursor_forward_thread(void *arg) {
     usleep(TARGET_PROCESS_WAIT_INTERVAL_US);
   }
 
-  int fd = open_output_file();
-  if (fd < 0) {
-    wp_log("cursor forward: WALLPIPER_CURSOR_POS_FILE not set or unopenable, "
-           "disabled");
+  int fd = open_env_output_file("WALLPIPER_CURSOR_POS_FILE");
+  int ws_fd = open_env_output_file("WALLPIPER_WINDOW_STATE_FILE");
+  if (fd < 0 && ws_fd < 0) {
+    wp_log("cursor forward: neither WALLPIPER_CURSOR_POS_FILE nor "
+           "WALLPIPER_WINDOW_STATE_FILE is set or openable, disabled");
     return NULL;
   }
 
   bool buttons_supported = true;
   uint32_t buttons = 0, press_seq = 0, release_seq = 0;
 
+  bool window_state_supported = (ws_fd >= 0);
+  bool have_last_ws = false;
+  wp_window_state_ipc_t last_ws;
+  memset(&last_ws, 0, sizeof(last_ws));
+  unsigned int tick = 0;
+
   for (;;) {
-    wp_cursor_ipc_t payload;
-    if (query_cursor_pos(&payload)) {
-      if (buttons_supported) {
-        query_cursor_buttons(&buttons, &press_seq, &release_seq,
-                             &buttons_supported);
-      }
-      payload.buttons = buttons;
-      payload.press_seq = press_seq;
-      payload.release_seq = release_seq;
-      if (pwrite(fd, &payload, sizeof(payload), 0) !=
-          (ssize_t)sizeof(payload)) {
-        wp_log("cursor forward: pwrite failed");
+    if (fd >= 0) {
+      wp_cursor_ipc_t payload;
+      if (query_cursor_pos(&payload)) {
+        if (buttons_supported) {
+          query_cursor_buttons(&buttons, &press_seq, &release_seq,
+                               &buttons_supported);
+        }
+        payload.buttons = buttons;
+        payload.press_seq = press_seq;
+        payload.release_seq = release_seq;
+        if (pwrite(fd, &payload, sizeof(payload), 0) !=
+            (ssize_t)sizeof(payload)) {
+          wp_log("cursor forward: pwrite failed");
+        }
       }
     }
+
+    if (window_state_supported && (tick % WINDOW_STATE_POLL_DIVIDER) == 0) {
+      wp_window_state_ipc_t ws;
+      if (query_window_state(&ws, &window_state_supported)) {
+        if (!have_last_ws || memcmp(&ws, &last_ws, sizeof(ws)) != 0) {
+          if (pwrite(ws_fd, &ws, sizeof(ws), 0) != (ssize_t)sizeof(ws)) {
+            wp_log("window state forward: pwrite failed");
+          } else {
+            last_ws = ws;
+            have_last_ws = true;
+          }
+        }
+      }
+    }
+
+    tick++;
     usleep(CURSOR_POLL_INTERVAL_US);
   }
 
